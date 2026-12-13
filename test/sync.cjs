@@ -6,11 +6,14 @@ let failPart = false,
   seq = 100,
   offline = false;
 let blockNext;
+let uk = "9223372036854775801";
+const md5 = (value) => crypto.createHash("md5").update(value).digest("hex");
 const requests = [];
 const files = new Map(),
   pending = new Map();
 const obs = {
   Plugin: class {},
+  Modal: class {},
   PluginSettingTab: class {},
   Notice: class {},
   async requestUrl(req) {
@@ -34,6 +37,11 @@ const obs = {
         expires_in: 3600,
       });
     requests.push(method);
+    if (method === "uinfo")
+      return {
+        status: 200,
+        text: '{"errno":0,"uk":' + uk + ',"netdisk_name":"测试用户"}',
+      };
     if (method === "list") {
       lists++;
       if (offline) throw Error("offline");
@@ -108,7 +116,8 @@ global.window = {
   setInterval: () => 0,
 };
 global.document = { hidden: false };
-async function device() {
+async function device(group = "test", options = {}) {
+  const storage = options.storage || new Map();
   const data = new Map(),
     p = new Sync();
   const file = (path) => ({
@@ -140,13 +149,18 @@ async function device() {
   Object.assign(p, {
     app: {
       vault,
-      loadLocalStorage: () => null,
-      saveLocalStorage: () => {},
+      loadLocalStorage: (k) => storage.get(k) ?? null,
+      saveLocalStorage: (k, v) =>
+        v === null ? storage.delete(k) : storage.set(k, v),
       workspace: { onLayoutReady: (fn) => fn(), on: events.on.bind(events) },
     },
     events,
     trash: new Map(),
-    loadData: async () => null,
+    loadData: async () => options.history || {},
+    storage,
+    registerObsidianProtocolHandler(name, handler) {
+      this.protocol = handler;
+    },
     registerEvent() {},
     registerDomEvent(target, event, fn) {
       this.events.on(event, fn);
@@ -162,6 +176,7 @@ async function device() {
     data,
   });
   await p.onload();
+  if (options.skipLogin) return p;
   p.appName = "笔记";
   p.appKey = "key";
   p.secret = "fake";
@@ -169,7 +184,192 @@ async function device() {
   await p.connect();
   p.session.expires = 0;
   assert.equal(await p.access(), "test");
+  if (group) p.binding = { id: md5(group), name: group, owner: p.profile.key };
   return p;
+}
+async function testVaultManagement() {
+  const first = await device(null);
+  const second = await device(null);
+  const both = "同名仓库 📒";
+  first.data.set("第一页.md", Buffer.from("A"));
+  second.data.set("第一页.md", Buffer.from("B"));
+  second.data.set("only-in-second.md", Buffer.from("never mix"));
+  const beforeCreate = files.size;
+  await assert.rejects(first.sync(), /请先.*仓库/);
+  assert.equal(beforeCreate, files.size);
+  await Promise.all([
+    first.bindVault({ name: both }),
+    second.bindVault({ name: both }),
+  ]);
+  assert.notEqual(first.binding.id, second.binding.id);
+  const phone = await device(null);
+  assert.equal(
+    [...phone.directory.values()].filter((entry) => entry.name === both).length,
+    2,
+  );
+  assert(phone.directory.get(first.binding.id).updated);
+  assert.equal(phone.data.size, 0);
+  await phone.bindVault({ id: first.binding.id });
+  assert.deepEqual(phone.data, first.data);
+  assert(!phone.data.has("only-in-second.md"));
+  assert(phone.auto);
+  await assert.rejects(phone.bindVault({ id: second.binding.id }), /解除/);
+  const id = phone.binding.id;
+  const currentScope = phone.scope();
+  const records = files.size;
+  phone.unlink();
+  assert.equal(phone.auto, false);
+  assert.equal(phone.binding, null);
+  assert.equal(phone.data.get("第一页.md").toString(), "A");
+  assert.equal(files.size, records);
+  await assert.rejects(phone.sync(), /选择或新建/);
+  await phone.bindVault({ id });
+  assert.equal(phone.scope(), currentScope);
+  assert.equal(files.size, records);
+  const originalUser = uk;
+  uk = "9223372036854775802";
+  phone.session.expires = 0;
+  const beforeChange = requests.length;
+  await assert.rejects(phone.sync(), /账号或应用/);
+  assert.equal(phone.auto, false);
+  assert.equal(phone.session, undefined);
+  assert.deepEqual(requests.slice(beforeChange), ["uinfo"]);
+  assert.equal(files.size, records);
+  uk = originalUser;
+  console.log(
+    "PASS: separate IDs for same names, cloud discovery, explicit binding, unlink, 64-bit account isolation",
+  );
+
+  const oldGroup = "之前的笔记";
+  const legacyPrefix = md5(oldGroup);
+  const oldPath = "旧数据.md";
+  const oldScope = md5("key//apps/笔记/obs1-" + legacyPrefix + "-");
+  const oldContent = Buffer.from("版本不变");
+  const oldVersion = Buffer.concat([
+    Buffer.from("0".repeat(32) + "\n" + oldPath + "\n"),
+    oldContent,
+  ]);
+  const oldFile =
+    "/apps/笔记/obs1-" +
+    legacyPrefix +
+    "-" +
+    md5(oldPath) +
+    "-" +
+    "0".repeat(32) +
+    "-" +
+    md5(oldVersion) +
+    ".bin";
+  files.set(oldFile, { id: files.size + 1, time: ++seq, data: oldVersion });
+  const legacyKey = "baidu-sync-v1:test:undefined:";
+  const storage = new Map([
+    [
+      legacyKey,
+      JSON.stringify({
+        group: oldGroup,
+        appName: "笔记",
+        appKey: "key",
+        secret: "fake",
+        session: first.session,
+        auto: false,
+        interval: 5000,
+      }),
+    ],
+  ]);
+  const oldHistory = {
+    [oldScope]: {
+      [md5(oldPath)]: {
+        path: oldPath,
+        id: md5(oldVersion),
+        hash: md5(oldContent),
+        seen: [],
+      },
+    },
+  };
+  const migrate = await device(null, {
+    storage,
+    history: oldHistory,
+    skipLogin: true,
+  });
+  assert(!storage.has(legacyKey));
+  assert.equal(migrate.interval, 5000);
+  const oldClient = await device(null);
+  assert.equal(oldClient.directory.get(legacyPrefix).name, "");
+  await assert.rejects(
+    oldClient.bindVault({ id: legacyPrefix, group: "错的组" }),
+    /不符/,
+  );
+  migrate.data.set(oldPath, oldContent);
+  const priorSize = files.size;
+  const writeHistory = migrate.saveData;
+  migrate.saveData = async () => {
+    throw new Error("模拟磁盘写入失败");
+  };
+  await assert.rejects(migrate.sync(), /磁盘写入失败/);
+  assert.equal(migrate.binding, null);
+  assert.equal(migrate.legacyGroup, oldGroup);
+  assert.equal(files.size, priorSize);
+  migrate.saveData = writeHistory;
+  await migrate.sync();
+  assert.equal(migrate.binding.id, legacyPrefix);
+  assert.equal(files.size, priorSize + 1);
+  assert.deepEqual(migrate.history[migrate.scope()], oldHistory[oldScope]);
+  assert(!migrate.history[oldScope]);
+  const reopen = await device(null, {
+    storage,
+    history: oldHistory,
+    skipLogin: true,
+  });
+  assert.equal(reopen.binding.id, legacyPrefix);
+  await reopen.refreshDirectory();
+  assert.equal(reopen.directory.get(legacyPrefix).name, oldGroup);
+  await oldClient.bindVault({ id: legacyPrefix });
+  assert.deepEqual(oldClient.data, migrate.data);
+  console.log(
+    "PASS: 0.4.1 storage, history and cloud data migration, reconnect after restart",
+  );
+  const bundle = await first.makePairing();
+  assert.match(bundle.link, /^obsidian:\/\/baidu-vault-pair\?data=v1\./);
+  assert.match(bundle.image, /^data:image\/gif;base64,/);
+  assert(!bundle.link.includes(bundle.code));
+  const target = await device(null, { skipLogin: true });
+  const wrongCode = bundle.code.replace(
+    /^./,
+    bundle.code[0] === "A" ? "B" : "A",
+  );
+  await assert.rejects(
+    target.importPairing(bundle.link, wrongCode),
+    /密钥错误/,
+  );
+  const originalNow = Date.now;
+  try {
+    Date.now = () => bundle.expires + 1;
+    await assert.rejects(
+      target.importPairing(bundle.link, bundle.code),
+      /过期/,
+    );
+  } finally {
+    Date.now = originalNow;
+  }
+  assert(!target.secret);
+  await target.importPairing(bundle.link, bundle.code);
+  assert.equal(target.secret, first.secret);
+  assert(!target.session.token && !target.session.refresh && !target.binding);
+  uk = "9223372036854775802";
+  await assert.rejects(target.connect(), /账号或应用/);
+  uk = originalUser;
+  await target.start();
+  await target.connect();
+  assert(target.directory.has(first.binding.id));
+  assert.equal(target.binding, null);
+  await target.bindVault({ id: second.binding.id });
+  assert.deepEqual(target.data, second.data);
+  await assert.rejects(
+    target.importPairing(bundle.link, bundle.code),
+    /未绑定/,
+  );
+  console.log(
+    "PASS: encrypted pairing, expiry, wrong code and different account rejection, fresh device grant",
+  );
 }
 (async () => {
   const [a, b, c] = await Promise.all([device(), device(), device()]),
@@ -244,8 +444,7 @@ async function device() {
   await a.sync();
   await b.sync();
   assert.deepEqual(b.data.get("大.pdf"), large);
-  const auto = await device();
-  auto.group = "自动";
+  const auto = await device("自动");
   auto.auto = true;
   auto.data.set("初稿.md", Buffer.from("定时测试"));
   auto.events.emit("modify", { path: "初稿.md" });
@@ -257,8 +456,7 @@ async function device() {
   tick();
   await wait(auto);
   assert.match(auto.message, /上传 1/);
-  const peer = await device();
-  peer.group = "自动";
+  const peer = await device("自动");
   peer.auto = true;
   peer.events.emit("visibilitychange");
   await wait(peer);
@@ -274,9 +472,8 @@ async function device() {
   assert(peer.data.has("终稿.md"));
   assert(!peer.data.has("初稿.md"));
   console.log("PASS: edit timer, foreground, online, consecutive renames");
-  const writer = await device(),
-    reader = await device();
-  writer.group = reader.group = "speed";
+  const writer = await device("speed"),
+    reader = await device("speed");
   for (let i = 0; i < 120; i++)
     writer.data.set(i + ".md", Buffer.from("大库测试" + i));
   await writer.sync();
@@ -351,10 +548,9 @@ async function device() {
   console.log(
     "PASS: burst spanning multiple pages, concurrent same-path conflicts",
   );
-  const left = await device(),
-    right = await device();
+  const left = await device("未保存"),
+    right = await device("未保存");
   left.auto = right.auto = true;
-  left.group = right.group = "未保存";
   change(left, "初始");
   await left.runAuto("edit");
   await right.runAuto("poll");
@@ -373,9 +569,8 @@ async function device() {
   console.log(
     "PASS: unsaved editor buffer deferred and both revisions retained",
   );
-  const staging = await device(),
-    observer = await device();
-  staging.group = observer.group = "删除进行中";
+  const staging = await device("删除进行中"),
+    observer = await device("删除进行中");
   staging.auto = true;
   await staging.sync();
   blockNext = new Promise((resolve) => (release = resolve));
@@ -392,9 +587,9 @@ async function device() {
   assert(!observer.data.has("1.md"));
   console.log("PASS: deleted during first upload");
 
-  const latA = await device(),
-    latB = await device();
-  latA.group = latB.group = "timing";
+  await testVaultManagement();
+  const latA = await device("timing"),
+    latB = await device("timing");
   await latA.sync();
   await latB.sync();
   global.window = { setTimeout, clearTimeout };
@@ -425,8 +620,7 @@ async function device() {
     Math.round(receivedAt),
   );
 
-  const d = await device();
-  d.group = "独立";
+  const d = await device("独立");
   await d.sync();
   assert.equal(d.data.size, 0);
   console.log(

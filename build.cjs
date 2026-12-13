@@ -25,5 +25,5 @@ require("esbuild").buildSync({
   platform: "browser",
   external: ["obsidian"],
   bundle: true,
-  banner: { js: "/*! js-md5\n" + license + "\n*/" },
+  banner: { js: "/*! Third-party notices\n" + license + "\n*/" },
 });

@@ -1,11 +1,15 @@
-import {
-  Plugin,
-  PluginSettingTab,
-  Setting,
-  requestUrl,
-  Notice,
-} from "obsidian";
+import { Plugin, requestUrl, Notice } from "obsidian";
 import { md5 } from "js-md5";
+import { NetdiskSettingsTab, ReceivePairing } from "./settings";
+import {
+  addToCatalog,
+  identity,
+  legacyId,
+  markerFile,
+  newVaultId,
+  vaultName,
+} from "./catalog";
+import { decryptPairing, generatePairing } from "./pairing";
 
 const oauth = "https://openapi.baidu.com/oauth/2.0";
 const xpan = "https://pan.baidu.com/rest/2.0/xpan/file";
@@ -73,103 +77,6 @@ function postForm(fields) {
   };
 }
 
-class NetdiskSettingsTab extends PluginSettingTab {
-  constructor(app, plugin) {
-    super(app, plugin);
-    this.plugin = plugin;
-  }
-
-  display() {
-    const { containerEl: el, plugin } = this;
-    el.empty();
-    el.createEl("p", {
-      text: "请使用自己的百度网盘开放平台应用。密钥和令牌在本机明文保存。同步组相同的设备会同步支持的笔记、附件及删除操作，网盘版本未加密。",
-    });
-    const entry = (label, key, password = false) => {
-      new Setting(el).setName(label).addText((input) => {
-        input.setValue(plugin[key] || "").onChange((value) => {
-          if (plugin.busy) return;
-          if (key !== "group") plugin.session = undefined;
-          plugin.auto = false;
-          plugin.cache = null;
-          plugin[key] = value.trim();
-          plugin.persist();
-        });
-        if (password) input.inputEl.type = "password";
-        input.inputEl.autocomplete = "off";
-        input.setDisabled(Boolean(plugin.busy));
-      });
-    };
-    entry("应用名称（与百度控制台一致）", "appName");
-    entry("AppKey", "appKey");
-    entry("SecretKey", "secret", true);
-    entry("同步组", "group");
-    new Setting(el)
-      .setName("前台检查间隔")
-      .setDesc("仅影响接收端。间隔越短，网络请求和耗电越多。")
-      .addDropdown((menu) =>
-        menu
-          .addOption("1500", "快速 · 1.5 秒")
-          .addOption("5000", "均衡 · 5 秒")
-          .addOption("15000", "省电 · 15 秒")
-          .setValue(String(plugin.interval))
-          .onChange((value) => {
-            plugin.interval = Number(value);
-            plugin.persist();
-            plugin.planPoll();
-          }),
-      );
-    const status = el.createEl("p", { text: plugin.message || "等待操作" });
-    this.status = status;
-    status.setAttr("role", "status");
-    if (plugin.session?.verification) {
-      el.createEl("a", {
-        text: "打开百度授权页面",
-        href: plugin.session.verification,
-        attr: { target: "_blank", rel: "noopener noreferrer" },
-      });
-    }
-    const action = (label, run) => {
-      new Setting(el).addButton((button) =>
-        button
-          .setButtonText(label)
-          .setDisabled(Boolean(plugin.busy))
-          .onClick(async () => {
-            if (plugin.busy) return;
-            plugin.busy = true;
-            plugin.message = "正在执行：" + label;
-            this.display();
-            try {
-              plugin.message = await run();
-            } catch (error) {
-              plugin.message = error.message;
-            } finally {
-              plugin.busy = false;
-              plugin.planPoll();
-              if (this.containerEl.isConnected) this.display();
-            }
-          }),
-      );
-    };
-    action("生成设备码", () => plugin.start());
-    action("浏览器授权后，确认连接", () => plugin.connect());
-    action("立即双向同步", () => plugin.sync());
-    action(plugin.auto ? "暂停自动同步" : "开启自动同步", async () => {
-      if (!plugin.session?.token) throw new Error("请先授权");
-      plugin.auto = !plugin.auto;
-      plugin.persist();
-      return plugin.auto ? plugin.sync() : "已暂停";
-    });
-    action("清除本机授权", async () => {
-      plugin.auto = false;
-      plugin.session = undefined;
-      plugin.secret = "";
-      plugin.persist();
-      return "已清除本机密钥和令牌";
-    });
-  }
-}
-
 const encode = (text) => new TextEncoder().encode(text);
 const chunkSize = 4 * 1024 * 1024;
 const limit = 64 * 1024 * 1024;
@@ -233,24 +140,36 @@ function unpack(bytes, entry, key) {
   }
   return { path, deleted, data: bytes.slice(end + 1) };
 }
+function bindingScope(binding) {
+  return md5("vault:" + binding.owner + ":" + binding.id);
+}
 module.exports = class VaultSync extends Plugin {
   async onload() {
-    this.storageKey =
+    const oldKey =
       "baidu-sync-v1:" +
       this.app.vault.getName() +
       ":" +
       this.app.vault.configDir +
       ":" +
       (this.app.appId || "");
-    const config = JSON.parse(
-      this.app.loadLocalStorage(this.storageKey) || "{}",
-    );
+    this.storageKey = "baidu-vault-sync:v2";
+    const saved = this.app.loadLocalStorage(this.storageKey);
+    const legacy = !saved && this.app.loadLocalStorage(oldKey);
+    const config = JSON.parse(saved || legacy || "{}");
     this.appName = config.appName || "";
-    this.group = config.group || "我的笔记";
-    this.secret = config.secret || "";
     this.appKey = config.appKey || "";
+    this.secret = config.secret || "";
     this.session = config.session;
-    this.auto = Boolean(config.auto && this.session?.token);
+    this.binding = config.binding || null;
+    this.expectedOwner = config.expectedOwner;
+    this.legacyGroup =
+      config.legacyGroup ||
+      (legacy && config.session?.token && config.group) ||
+      undefined;
+    this.directory = new Map();
+    this.auto = Boolean(
+      config.auto && this.session?.token && (this.binding || this.legacyGroup),
+    );
     this.interval = [1500, 5000, 15000].includes(config.interval)
       ? config.interval
       : 1500;
@@ -259,8 +178,29 @@ module.exports = class VaultSync extends Plugin {
     this.retryAt = 0;
     this.history = (await this.loadData()) || {};
     this.removals = JSON.parse(
-      this.app.loadLocalStorage(this.storageKey + ":removed") || "{}",
+      this.app.loadLocalStorage(this.storageKey + ":removed") ||
+        (legacy && this.app.loadLocalStorage(oldKey + ":removed")) ||
+        "{}",
     );
+    if (legacy) {
+      this.saveRemovals();
+      this.persist();
+      this.app.saveLocalStorage(oldKey, null);
+      this.app.saveLocalStorage(oldKey + ":removed", null);
+    }
+    this.registerObsidianProtocolHandler("baidu-vault-pair", ({ data }) => {
+      if (
+        this.binding ||
+        this.legacyGroup ||
+        this.session?.token ||
+        this.busy
+      ) {
+        new Notice("请先切换到需要配对的未授权仓库");
+        return;
+      }
+      if (typeof data === "string" && data.length < 1800)
+        new ReceivePairing(this, data).open();
+    });
     this.tab = new NetdiskSettingsTab(this.app, this);
     this.addSettingTab(this.tab);
     this.app.workspace.onLayoutReady(() => {
@@ -298,7 +238,7 @@ module.exports = class VaultSync extends Plugin {
       this.timer = window.setTimeout(() => this.runAuto("edit"), delay);
     };
     const rememberRemoval = (path, destination) => {
-      if (this.closed || !path) return;
+      if (this.closed || !path || (!this.binding && !this.legacyGroup)) return;
       const scope = this.scope();
       const pending = (this.removals[scope] ||= {});
       for (const item of Object.values(pending)) {
@@ -425,9 +365,7 @@ module.exports = class VaultSync extends Plugin {
       this.busy = false;
       this.planPoll();
       if (this.tab.status?.isConnected) {
-        if (this.tab.containerEl.querySelector("input:disabled"))
-          this.tab.display();
-        else this.tab.status.textContent = this.message || "已同步";
+        this.tab.updateSummary();
       }
     }
   }
@@ -437,27 +375,81 @@ module.exports = class VaultSync extends Plugin {
       JSON.stringify(this.removals),
     );
   }
+
   scope() {
-    return md5(
-      this.appKey + "//apps/" + this.appName + "/obs1-" + md5(this.group) + "-",
-    );
+    if (this.legacyGroup && !this.binding)
+      return md5(
+        this.appKey +
+          "//apps/" +
+          this.appName +
+          "/obs1-" +
+          legacyId(this.legacyGroup) +
+          "-",
+      );
+    if (!this.binding) return "";
+    return bindingScope(this.binding);
   }
   persist() {
-    const { appName, appKey, secret, group, session, auto } = this;
+    const {
+      appName,
+      appKey,
+      secret,
+      session,
+      auto,
+      binding,
+      expectedOwner,
+      legacyGroup,
+    } = this;
     this.app.saveLocalStorage(
       this.storageKey,
       JSON.stringify({
         appName,
         appKey,
         secret,
-        group,
+        binding,
+        expectedOwner,
+        legacyGroup,
         session: session?.token ? session : null,
         auto,
         interval: this.interval,
       }),
     );
   }
+  resetSync() {
+    this.auto = false;
+    this.cache = null;
+    this.lastCheck = undefined;
+    this.retryCount = this.retryAt = 0;
+    this.firstEdit = undefined;
+    this.rescan = this.queued = false;
+    this.dirty.clear();
+    window.clearTimeout(this.timer);
+    window.clearTimeout(this.pollTimer);
+  }
+  forgetAccount() {
+    this.resetSync();
+    this.profile = this.verifiedToken = this.session = undefined;
+    this.directory = new Map();
+    this.loadedDirectory = false;
+    this.secret = "";
+    this.expectedOwner = undefined;
+    this.persist();
+    return "已清除本仓库的百度授权";
+  }
+  unlink() {
+    const scope = this.scope();
+    this.resetSync();
+    if (scope) {
+      delete this.removals[scope];
+      this.saveRemovals();
+    }
+    this.legacyGroup = undefined;
+    this.binding = null;
+    this.persist();
+    return "已解除绑定，保留本地文件和云端版本";
+  }
   setToken(result) {
+    this.verifiedToken = undefined;
     this.session = {
       token: result.access_token,
       refresh: result.refresh_token || this.session?.refresh,
@@ -482,7 +474,131 @@ module.exports = class VaultSync extends Plugin {
     }
     return this.session.token;
   }
+  async ensureAccount() {
+    if (!/^[\p{L}\p{N} _-]{1,12}$/u.test(this.appName) || !this.appKey)
+      throw new Error("请检查应用名称和 AppKey");
+    const token = await this.access();
+    if (
+      this.verifiedToken === token &&
+      this.profile &&
+      (!this.binding || this.binding.owner === this.profile.key)
+    )
+      return this.profile;
+    const { raw } = await json(
+      "核对百度账号",
+      endpoint("https://pan.baidu.com/rest/2.0/xpan/nas", {
+        method: "uinfo",
+        access_token: token,
+      }),
+    );
+    const user = identity(raw, this.appKey, this.appName);
+    if (
+      (this.expectedOwner && this.expectedOwner !== user.key) ||
+      (this.binding && this.binding.owner !== user.key)
+    ) {
+      this.resetSync();
+      this.session = this.profile = this.verifiedToken = undefined;
+      this.directory.clear();
+      this.loadedDirectory = false;
+      this.persist();
+      throw new Error("百度账号或应用与原绑定不符，已暂停。请使用原账号授权");
+    }
+    if (this.closed) throw new Error("插件已关闭");
+    if (this.legacyGroup && !this.binding) {
+      const id = legacyId(this.legacyGroup);
+      const oldScope = md5(
+        this.appKey + "//apps/" + this.appName + "/obs1-" + id + "-",
+      );
+      let name;
+      try {
+        name = vaultName(this.legacyGroup);
+      } catch {
+        name = "旧版仓库 " + id.slice(0, 8);
+      }
+      const migrated = { id, name, owner: user.key };
+      const scope = bindingScope(migrated);
+      // Keep the source keys until the new ledger has been saved, so a failed migration can retry.
+      if (this.history[oldScope]) {
+        const next = {
+          ...this.history,
+          [scope]: this.history[scope] || this.history[oldScope],
+        };
+        delete next[oldScope];
+        await this.saveData(next);
+        this.history = next;
+      }
+      if (this.removals[oldScope]) {
+        const pending = {
+          ...this.removals,
+          [scope]: this.removals[scope] || this.removals[oldScope],
+        };
+        delete pending[oldScope];
+        this.app.saveLocalStorage(
+          this.storageKey + ":removed",
+          JSON.stringify(pending),
+        );
+        this.removals = pending;
+      }
+      this.binding = migrated;
+      this.legacyGroup = undefined;
+    }
+    this.profile = user;
+    this.verifiedToken = token;
+    this.expectedOwner = user.key;
+    this.persist();
+    return user;
+  }
+  async refreshDirectory() {
+    await this.ensureAccount();
+    await this.list("/apps/" + this.appName, null, this.session.token);
+    return "发现 " + this.directory.size + " 个云端仓库";
+  }
+  async publishMarker(id, name) {
+    const marker = markerFile(id, name);
+    await this.upload(
+      "/apps/" + this.appName + "/" + marker.path,
+      marker.bytes,
+      this.session.token,
+    );
+    addToCatalog(this.directory, { server_filename: marker.path });
+  }
+  async bindVault({ id, name, group }) {
+    if (this.binding || this.legacyGroup) throw new Error("请先解除原仓库绑定");
+    await this.refreshDirectory();
+    const user = this.profile;
+    if (id) {
+      const item = this.directory.get(id);
+      if (!item) throw new Error("找不到该云端仓库，请刷新后重试");
+      if (!item.name && legacyId(group) !== id)
+        throw new Error("原同步组名称与仓库编号不符");
+      name = item.name || vaultName(group);
+      if (!item.name) await this.publishMarker(id, name);
+    } else {
+      name = vaultName(name);
+      id = newVaultId();
+      await this.publishMarker(id, name);
+    }
+    if (this.closed) throw new Error("插件已关闭");
+    this.resetSync();
+    this.binding = { id, name, owner: user.key };
+    this.auto = true;
+    this.persist();
+    return this.sync();
+  }
+  async makePairing() {
+    return generatePairing(this);
+  }
+  async importPairing(link, code) {
+    if (this.session?.token || this.binding || this.legacyGroup)
+      throw new Error("请在未绑定、未授权的仓库中配对");
+    const config = await decryptPairing(link, code);
+    this.resetSync();
+    Object.assign(this, config);
+    this.persist();
+    return this.start();
+  }
   async list(dir, prefix, token, previous) {
+    const directory = previous ? this.directory : new Map();
     const groups = previous?.groups || new Map();
     const changed = new Set();
     const pageSize = previous ? 32 : 500;
@@ -513,6 +629,8 @@ module.exports = class VaultSync extends Plugin {
           .map((file) => file.fs_id)
           .join(",");
       for (const file of files) {
+        addToCatalog(directory, file);
+        if (!prefix) continue;
         newest = Math.max(newest, Number(file.server_mtime) || 0);
         const name = file.server_filename || file.path.split("/").pop();
         if (!name.startsWith(prefix)) continue;
@@ -538,6 +656,8 @@ module.exports = class VaultSync extends Plugin {
         return this.list(dir, prefix, token);
       }
     }
+    this.directory = directory;
+    this.loadedDirectory = true;
     return {
       groups,
       newest,
@@ -568,12 +688,13 @@ module.exports = class VaultSync extends Plugin {
     }
   }
   async reconcile(mode, edits) {
-    if (!/^[\p{L}\p{N} _-]{1,12}$/u.test(this.appName) || !this.group.trim())
-      throw new Error("请检查应用名称和同步组");
-    const token = await this.access();
+    await this.ensureAccount();
+    if (!this.binding || !/^[a-f0-9]{32}$/.test(this.binding.id))
+      throw new Error("请先在仓库管理中选择或新建云端仓库");
+    const token = this.session.token;
     const vault = this.app.vault;
     const dir = "/apps/" + this.appName;
-    const prefix = "obs1-" + md5(this.group) + "-";
+    const prefix = "obs1-" + this.binding.id + "-";
     const scope = this.scope();
     const pending = (this.removals[scope] ||= {});
     const state = (this.history[scope] ||= {});
@@ -586,6 +707,9 @@ module.exports = class VaultSync extends Plugin {
         : await this.list(dir, prefix, token, cached);
     if (mode !== "edit" || !cached) this.lastCheck = Date.now();
     const { groups, changed, full } = listing;
+    if (full && !this.directory.get(this.binding.id)?.name) {
+      await this.publishMarker(this.binding.id, this.binding.name);
+    }
     const locals = new Map();
     if (full) {
       for (const f of vault.getFiles())
@@ -679,6 +803,8 @@ module.exports = class VaultSync extends Plugin {
           }
           versions.set(id, { id, parent });
           groups.set(key, versions);
+          const entry = this.directory.get(this.binding.id);
+          if (entry) entry.updated = Math.floor(Date.now() / 1000);
           sent++;
         }
         state[key] = { id, hash, path, seen: base?.seen || [] };
@@ -809,10 +935,14 @@ module.exports = class VaultSync extends Plugin {
     return summary;
   }
   async start() {
+    if (!/^[\p{L}\p{N} _-]{1,12}$/u.test(this.appName))
+      throw new Error("请检查应用名称");
     if (!this.appKey || !this.secret)
       throw new Error("请填写 AppKey 和 SecretKey");
-    this.auto = false;
-    this.cache = null;
+    this.resetSync();
+    this.profile = this.verifiedToken = undefined;
+    this.directory.clear();
+    this.loadedDirectory = false;
     this.session = undefined;
     this.persist();
     const { result } = await json(
@@ -853,7 +983,7 @@ module.exports = class VaultSync extends Plugin {
     );
     if (!result.access_token) throw new Error("百度未返回访问凭证");
     this.setToken(result);
-    return "百度已授权，可开启自动同步。";
+    return this.refreshDirectory();
   }
 
   async upload(path, bytes, token) {
