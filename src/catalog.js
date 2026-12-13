@@ -1,6 +1,7 @@
 import { md5 } from "js-md5";
 
 const marker = /^bvs1-([0-9a-f]{32})-([A-Za-z0-9_-]{1,128})\.json$/;
+const control = /^bvs2-(trash|retired)-([0-9a-f]{32})\.json$/;
 const revision =
   /^obs1-([0-9a-f]{32})-([0-9a-f]{32})-[0-9a-f]{32}-[0-9a-f]{32}\.bin$/;
 const encoder = new TextEncoder();
@@ -45,16 +46,28 @@ export function markerFile(id, name) {
   };
 }
 
+export function controlName(kind, id) {
+  if (!["trash", "retired"].includes(kind) || !/^[0-9a-f]{32}$/.test(id))
+    throw new Error("无效的云端仓库标记");
+  return "bvs2-" + kind + "-" + id + ".json";
+}
+
 // Each vault publishes its own marker. Independent devices never replace a shared index.
 export function addToCatalog(catalog, file) {
   if (file.isdir) return;
   const name = file.server_filename || file.path?.split("/").pop();
+  if (typeof name !== "string" || /[\r\n]/.test(name)) return;
+  const state = control.exec(name);
   const descriptor = marker.exec(name);
   const version = !descriptor && revision.exec(name);
-  if (!descriptor && !version) return;
-  const id = (descriptor || version)[1];
+  if (!descriptor && !version && !state) return;
+  const id = state ? state[2] : (descriptor || version)[1];
+  const kind = state ? state[1] : descriptor ? "marker" : "revision";
   const entry = catalog.get(id) || { id, name: "", updated: 0 };
-  if (descriptor) {
+  if (state) {
+    entry.trashed = true;
+    if (kind === "retired") entry.retired = true;
+  } else if (descriptor) {
     try {
       const decoded = new TextDecoder("utf-8", { fatal: true }).decode(
         decode64(descriptor[2]),
@@ -69,6 +82,7 @@ export function addToCatalog(catalog, file) {
     entry.updated = Math.max(entry.updated, Number(file.server_mtime) || 0);
   }
   catalog.set(id, entry);
+  return { id, kind, name };
 }
 
 export function identity(raw, appKey, appName) {

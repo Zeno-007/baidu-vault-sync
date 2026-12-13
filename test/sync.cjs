@@ -5,7 +5,8 @@ let failPart = false,
   lists = 0,
   seq = 100,
   offline = false;
-let blockNext;
+let blockNext,
+  failDelete = false;
 let uk = "9223372036854775801";
 const md5 = (value) => crypto.createHash("md5").update(value).digest("hex");
 const requests = [];
@@ -50,9 +51,30 @@ const obs = {
       const start = Number(q.get("start")),
         limit = Number(q.get("limit"));
       const list = [...files]
-        .map(([path, f]) => ({ path, fs_id: f.id, server_mtime: f.time }))
+        .map(([path, f]) => ({
+          path,
+          fs_id: f.id,
+          server_mtime: f.time,
+          size: f.data.length,
+          isdir: f.isdir || 0,
+        }))
         .sort((a, b) => b.server_mtime - a.server_mtime);
       return ok({ list: list.slice(start, start + limit) });
+    }
+    if (method === "filemanager") {
+      assert.equal(req.method, "POST");
+      assert.equal(q.get("opera"), "delete");
+      assert.equal(form.get("async"), "0");
+      const paths = JSON.parse(form.get("filelist"));
+      assert(paths.length > 0 && paths.length <= 50);
+      const info = paths.map((path) => {
+        if (failDelete) {
+          failDelete = false;
+          return { path, errno: -7 };
+        }
+        return { path, errno: files.delete(path) ? 0 : -9 };
+      });
+      return ok({ errno: 0, info });
     }
     if (method === "precreate" && blockNext) {
       const wait = blockNext;
@@ -201,6 +223,144 @@ async function device(group = "test", options = {}) {
     await p.claim(p.scope());
   }
   return p;
+}
+async function testCloudManager() {
+  const profile = sharedStorage();
+  const source = await device(null, { profile });
+  const desk = await device(null, { profile });
+  const peer = await device(null);
+  const reader = await device(null);
+  source.data.set("one.md", Buffer.from("source"));
+  desk.data.set("one.md", Buffer.from("other"));
+  await source.bindVault({ name: "相同名称" });
+  await desk.bindVault({ name: "相同名称" });
+  const id = source.binding.id;
+  const code = id.slice(0, 8);
+  const entry = async (p = desk) =>
+    (await p.getManagedVaults()).find((v) => v.id === id);
+  await peer.bindVault({ id });
+  const bound = await entry();
+  assert.match(bound.connection, /其他仓库/);
+  assert.equal(bound.versions, 1);
+  assert(bound.bytes > 0);
+  await assert.rejects(desk.manageCloudVault(bound, "trash"), /解除绑定/);
+  await assert.rejects(
+    source.manageCloudVault(await entry(source), "trash"),
+    /解除绑定/,
+  );
+  await assert.rejects(
+    desk.deleteCloudFiles(id, ["/apps/笔记/elsewhere"]),
+    /解除绑定/,
+  );
+  const original = uk;
+  uk = "999888";
+  await assert.rejects(reader.manageCloudVault(bound, "trash"), /账号或应用/);
+  uk = original;
+  source.unlink();
+  const stale = await entry();
+  peer.data.set("two.md", Buffer.from("updated"));
+  await peer.sync();
+  await assert.rejects(desk.manageCloudVault(stale, "trash"), /已变化/);
+  await assert.rejects(
+    desk.manageCloudVault(await entry(), "purge", code),
+    /已变化/,
+  );
+  await assert.rejects(
+    desk.deleteCloudFiles(id, ["/apps/笔记/elsewhere"]),
+    /范围/,
+  );
+  const reader2 = await device(null);
+  await desk.manageCloudVault(await entry(), "trash");
+  const inTrash = await entry();
+  assert(inTrash.trashed);
+  assert.equal(inTrash.versions, 2);
+  await assert.rejects(reader2.bindVault({ id }), /回收站/);
+  const bytes = files.size;
+  peer.data.set("offline.md", Buffer.from("local only"));
+  peer.events.emit("modify", { path: "offline.md" });
+  await peer.runAuto("edit");
+  assert(!peer.auto);
+  assert.match(peer.message, /回收站/);
+  assert.equal(files.size, bytes);
+  assert.equal(peer.data.size, 3);
+  await desk.manageCloudVault(inTrash, "restore");
+  assert(!(await entry()).trashed);
+  await peer.sync();
+  assert.equal((await entry()).versions, 3);
+  await assert.rejects(desk.manageCloudVault(inTrash, "purge", code), /已变化/);
+  // Cross several list pages and several deletion batches. Unrelated files must survive.
+  const root = "/apps/笔记/";
+  const rev = root + "obs1-" + id + "-";
+  const fake = (name, extra = {}) =>
+    files.set(name, {
+      id: ++seq,
+      time: seq,
+      data: Buffer.from("test"),
+      ...extra,
+    });
+  const validSuffix =
+    md5("key") + "-" + md5("parent") + "-" + md5("version") + ".bin";
+  fake(rev + "unrecognized.bin");
+  fake(rev + validSuffix + ".tmp");
+  fake(root + "sub/obs1-" + id + "-" + validSuffix);
+  fake(root + "bvs1-" + id + "-a.json");
+  fake(rev + validSuffix, { isdir: 1 });
+  fake(root + "unrelated.txt");
+  const keep = new Map(
+    [...files].filter(
+      ([path]) =>
+        (!path.startsWith(root + "bvs1-" + id + "-") &&
+          !path.startsWith(rev)) ||
+        path.endsWith(".tmp") ||
+        path.endsWith("unrecognized.bin") ||
+        path.endsWith("-a.json") ||
+        path === rev + validSuffix,
+    ),
+  );
+  for (let i = 0; i < 105; i++)
+    fake(
+      rev +
+        md5("item" + i) +
+        "-" +
+        md5("parent") +
+        "-" +
+        md5("version") +
+        ".bin",
+    );
+  for (let i = 0; i < 510; i++) fake(root + "other-" + i + ".txt");
+  const full = await entry();
+  assert.equal(full.versions, 108);
+  await desk.manageCloudVault(full, "trash");
+  const preview = await entry();
+  await assert.rejects(
+    desk.manageCloudVault(preview, "purge", "wrong"),
+    /不匹配/,
+  );
+  assert(![...files.keys()].some((k) => k.includes("bvs2-retired-" + id)));
+  failDelete = true;
+  await assert.rejects(desk.manageCloudVault(preview, "purge", code), /未确认/);
+  const partial = await entry();
+  assert(partial.retired && partial.trashed && partial.versions < 108);
+  await assert.rejects(desk.manageCloudVault(partial, "restore"), /无法还原/);
+  const progress = [];
+  await desk.manageCloudVault(partial, "purge", code, (x) => progress.push(x));
+  assert(progress.length >= 2);
+  assert.equal(await entry(), undefined);
+  assert(desk.directory.get(id).retired);
+  await assert.rejects(reader2.bindVault({ id }), /回收站/);
+  const total = files.size;
+  await assert.rejects(peer.sync(), /已删除/);
+  assert.equal(files.size, total);
+  assert.equal(peer.data.size, 3);
+  assert.equal(source.data.size, 1);
+  assert.equal(desk.data.size, 1);
+  for (const [name, file] of keep) assert.equal(files.get(name), file);
+  assert.equal([...files.keys()].filter((p) => p.startsWith(rev)).length, 3);
+  assert.deepEqual([...desk.data.values()], [Buffer.from("other")]);
+  await desk.sync();
+  console.log(
+    "PASS: account and binding checks, stale previews, trash, restore, offline edits, verified paged deletes, partial failure retry, isolation",
+  );
 }
 async function testIsolation() {
   const pc = sharedStorage(),
@@ -595,6 +755,8 @@ async function testVaultManagement() {
   await writer.sync();
   await reader.sync();
   writer.auto = reader.auto = true;
+  // Catch up with the 120 new versions the writer just published.
+  await writer.runAuto("poll");
   lists = reads = 0;
   await reader.runAuto("poll");
   assert.equal(lists, 1);
@@ -610,12 +772,12 @@ async function testVaultManagement() {
   assert.equal(writer.timer.delay, 350);
   lists = reads = 0;
   await writer.timer.fn();
-  assert.equal(lists, 0);
+  assert.equal(lists, 1);
   assert.equal(reads, 1);
   await reader.pollTimer.fn();
   assert.equal(reader.data.get("1.md").toString(), "三");
   console.log(
-    "PASS: 120 notes, idle reads 0, local edit reads 1, pre-upload lists 0, automatic receive",
+    "PASS: 120 notes, idle reads 0, local edit reads 1, one incremental safety check before upload, automatic receive",
   );
   let release;
   blockNext = new Promise((resolve) => (release = resolve));
@@ -737,6 +899,7 @@ async function testVaultManagement() {
     Math.round(receivedAt),
   );
 
+  await testCloudManager();
   const d = await device("独立");
   await d.sync();
   assert.equal(d.data.size, 0);

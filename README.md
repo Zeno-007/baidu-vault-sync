@@ -2,7 +2,7 @@
 
 用同一个百度账号管理多个独立仓库。每个本地仓库连接一个云端仓库，打开后自动同步笔记和附件。支持通过二维码或加密链接复用应用配置。设置界面为中文。
 
-**升级至 0.5.1 后，旧绑定会暂停，需要核对一次。** 如果已经混入其他仓库的文件，请勿恢复旧绑定或直接删除混入的文件。删除会随同步传到其他设备。网盘版本包含原始路径和内容，未做端到端加密。
+**从 0.5.0 或更早的版本升级时，旧绑定会暂停，需要核对一次。** 如果已经混入其他仓库的文件，请勿恢复旧绑定或直接删除混入的文件。删除会随同步传到其他设备。网盘版本包含原始路径和内容，未做端到端加密。
 
 ## 第一次连接
 
@@ -29,13 +29,23 @@
 - 点击「刷新仓库」可获取最新目录和各仓库的最近更新时间。云端更新时间表示最近的版本记录。插件只显示当前本地仓库的同步状态。
 - 手动安装时使用同一 GitHub Release 中的 `main.js` 和 `manifest.json`，放入 `.obsidian/plugins/baidu-vault-sync/`。最低支持 Obsidian 1.8.7。
 
+## 管理云端仓库
+
+从 0.6.0 起，在「设置 → Baidu Vault Sync → 管理云端仓库」中可以查看当前百度账号和应用下的各个仓库、编号、本机绑定状态、最近版本时间、版本数和文件总大小。版本数包括同一文件的多个版本和删除记录。空间统计按文件大小相加，实际配额以百度网盘为准。
+
+1. **先核对备份。** 在所有设备上检查本地文件并解除目标编号的绑定。插件会阻止删除它检测到的本机已绑定仓库，无法检测其他设备上的绑定。请先将各端都更新到 0.6.0 或以上，旧版本可能重新上传。已经混合的仓库请等各端分离并核对完整后再处理。
+2. **移入回收站。** 核对完整编号，点击「确认移入回收站」。仓库从可连接列表隐藏，全部版本仍在网盘，占用空间。在插件的「回收站」中点击「还原」可以撤销。其他设备读到标记后会暂停同步，不影响本地文件。
+3. **从网盘删除。** 在插件回收站选中目标，点「从网盘删除」，输入编号前 8 位并确认。插件重新核对账号、编号和文件清单，分批删除目标的名称及全部历史版本。在网盘中只留下一个含编号和状态的停用标记。此操作开始后，插件无法还原。如果中断，请刷新回收站，核对后选择「继续清理」。不要手动清理应用目录中的标记或版本文件。
+
+插件回收站与百度网盘回收站分开管理。按[百度网盘管理文件 FAQ](https://pan.baidu.com/union/doc/faq/管理文件/)，通过接口删除的文件会进入百度网盘回收站。保留时间和实际可恢复范围以百度网盘为准。删除整个云端仓库不会删除本地笔记。
+
 ## 同步行为
 
-- 编辑保存后约 350 毫秒发起同步。前台可选 1.5、5、15 秒检查一次。网络延迟、流量限制、系统挂起和大文件传输都会影响到达时间。切回前台或联网时会主动检查。
+- 编辑保存后约 350 毫秒发起同步。上传前也会检查云端回收站和停用标记。前台可选 1.5、5、15 秒检查一次。网络延迟、流量限制、系统挂起和大文件传输都会影响到达时间。切回前台或联网时会主动检查。
 - 启动、手动同步和定期核对会扫描仓库及网盘版本。日常检查优先处理近期变化。单个文件最多 64 MiB，需要整文件读入内存。支持 Markdown、Canvas、Base、TXT、PDF、常见图片、音视频和部分 Office 文件。隐藏目录、插件配置和冲突副本排除在外。
 - 插件运行期间在 Obsidian 删除已同步文件时，会发送删除标记。其他设备将文件移入仓库的 `.trash`。恢复时请将文件移回原路径后同步。插件关闭期间在外部删除的文件可能再次下载。
 - 同一文件有多个并行版本时，按版本深度和版本标识选择主版本。其他不同内容保存在文件名带有 `.sync-conflict-` 的本地副本中。请手动合并所需内容。
-- 网盘应用目录里以 `obs1-` 开头的文件保存版本和删除标记，`bvs1-` 文件登记仓库编号和名称。历史版本持续占用网盘空间。手动改名或删除单个版本可能破坏版本链。
+- 网盘应用目录里以 `obs1-` 开头的文件保存版本和删除标记，`bvs1-` 文件登记仓库编号和名称，`bvs2-` 文件标记回收站或停用状态。历史版本持续占用网盘空间。手动改名或删除单个版本可能破坏版本链。
 
 ## 账号、网络和隐私
 
@@ -47,13 +57,15 @@
 
 ## English
 
-Connect each local vault to an independent cloud vault under one Baidu Netdisk account and application. Use a separate empty local vault for each existing cloud ID. Upgrading to 0.5.1 pauses legacy bindings for review. If multiple vaults already share a history, keep sync paused, back up all devices, and separate verified copies into fresh vaults with distinct new cloud IDs. Only open vaults with the plugin enabled can sync. The settings UI is in Chinese. An encrypted QR code can transfer application credentials to another device, which still needs its own Baidu authorization. Keep the QR and the pairing key separate. Test with a separate vault first. Deletions propagate to the other vaults' local trash. Resolve divergent edits using the local conflict copies.
+Connect each local vault to an independent cloud vault under one Baidu Netdisk account and application. Use a separate empty local vault for each existing cloud ID. Upgrades from 0.5.0 and earlier pause legacy bindings for review. If multiple vaults already share a history, keep sync paused, back up all devices, and separate verified copies into fresh vaults with distinct new cloud IDs. Only open vaults with the plugin enabled can sync. The settings UI is in Chinese. An encrypted QR code can transfer application credentials to another device, which still needs its own Baidu authorization. Keep the QR and the pairing key separate. Test with a separate vault first. Deletions propagate to the other vaults' local trash. Resolve divergent edits using the local conflict copies.
+
+Update all devices, verify backups and unlink the target on every device before managing a cloud vault. The plugin trash retains history and supports restoration. Deletion from Netdisk removes the cloud history in batches, leaving a small retired ID marker and preserving local notes. This action cannot be undone in the plugin. Older devices may re-upload files.
 
 This free integration requires a Baidu account and developer application. It connects directly to Baidu OAuth and Netdisk services. File contents and paths are uploaded over HTTPS without end-to-end encryption. Credentials are stored in device-local Obsidian storage without additional encryption. There is no developer relay or telemetry. Version files accumulate in your Netdisk quota.
 
 ## Build and verification
 
-Use Node.js 22 or later. Run `npm ci`, then `npm test` to build the browser bundle and exercise it with simulated Obsidian vaults and a mock Baidu API. The tests cover incremental checks, conflicting edits, deletion, moves, multipart transfer retries, authorization, same-name vault isolation, migration retries and encrypted pairing. Real-device and live Baidu testing of this release is pending.
+Use Node.js 22 or later. Run `npm ci`, then `npm test` to build the browser bundle and exercise it with simulated Obsidian vaults and a mock Baidu API. The tests cover incremental checks, conflicting edits, deletion, moves, multipart transfer retries, authorization, same-name vault isolation, migration retries, encrypted pairing, cloud trash, restore and interrupted batch deletion. Real-device and live Baidu testing of this release is pending.
 
 ## License
 

@@ -1,4 +1,5 @@
 import { Modal, Notice, PluginSettingTab, Setting } from "obsidian";
+import { CloudManager } from "./manager-view";
 import { readQR } from "./pairing";
 import { legacyId } from "./catalog";
 
@@ -356,7 +357,13 @@ export class NetdiskSettingsTab extends PluginSettingTab {
         .setName(p.profile?.label || "百度账号")
         .setDesc(p.appName);
       action(account, "刷新仓库", () => p.refreshDirectory());
-      if (p.needsReview) {
+      if (binding && p.directory.get(binding.id)?.trashed) {
+        new Setting(el)
+          .setName("云端仓库已移入回收站或已删除")
+          .setDesc(
+            "同步已暂停，本地文件不变。请在云端仓库管理中核对状态，或解除绑定。",
+          );
+      } else if (p.needsReview) {
         const review = new Setting(el)
           .setName("旧绑定已暂停")
           .setDesc(
@@ -405,6 +412,17 @@ export class NetdiskSettingsTab extends PluginSettingTab {
         );
       }
       heading("云端仓库");
+      button(
+        new Setting(el).setName("版本、占用空间与回收站"),
+        "管理云端仓库",
+        () => {
+          if (p.busy) return new Notice("正在同步或授权，请稍后再试");
+          new CloudManager(p).open();
+        },
+      );
+      const available = [...p.directory.values()].filter(
+        (item) => !item.trashed,
+      );
       if (!binding && !p.legacyGroup) {
         button(
           new Setting(el).setName("将本地仓库独立上传"),
@@ -413,17 +431,17 @@ export class NetdiskSettingsTab extends PluginSettingTab {
           true,
         );
       }
-      if (!binding && !p.legacyGroup && p.directory.size)
+      if (!binding && !p.legacyGroup && available.length)
         el.createEl("p", {
           text: "首次连接已有编号需要空仓库。有笔记的独立仓库请新建云端仓库。",
         });
-      if (!p.directory.size)
+      if (!available.length)
         el.createEl("p", {
           text: p.loadedDirectory
             ? "此应用目录下暂无云端仓库"
             : "请刷新仓库列表",
         });
-      const entries = [...p.directory.values()].sort(
+      const entries = available.sort(
         (a, b) =>
           Number(b.id === binding?.id) - Number(a.id === binding?.id) ||
           b.updated - a.updated,

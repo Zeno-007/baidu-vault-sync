@@ -9,6 +9,7 @@ import {
   newVaultId,
   vaultName,
 } from "./catalog";
+import { managedVaults, manageVault } from "./management";
 import { decryptPairing, generatePairing } from "./pairing";
 
 const oauth = "https://openapi.baidu.com/oauth/2.0";
@@ -512,11 +513,12 @@ module.exports = class VaultSync extends Plugin {
     }
     return this.session.token;
   }
-  async ensureAccount() {
+  async ensureAccount(force = false) {
     if (!/^[\p{L}\p{N} _-]{1,12}$/u.test(this.appName) || !this.appKey)
       throw new Error("请检查应用名称和 AppKey");
     const token = await this.access();
     if (
+      !force &&
       this.verifiedToken === token &&
       this.profile &&
       (!this.binding || this.binding.owner === this.profile.key)
@@ -589,7 +591,67 @@ module.exports = class VaultSync extends Plugin {
   async refreshDirectory() {
     await this.ensureAccount();
     await this.list("/apps/" + this.appName, null, this.session.token);
-    return "发现 " + this.directory.size + " 个云端仓库，刷新列表不会下载笔记";
+    const active = Array.from(this.directory.values()).filter(
+      (item) => !item.trashed,
+    );
+    return "发现 " + active.length + " 个云端仓库，刷新列表不会下载笔记";
+  }
+  getManagedVaults() {
+    return managedVaults(this);
+  }
+  manageCloudVault(preview, operation, confirmation, progress) {
+    return manageVault(this, preview, operation, confirmation, progress);
+  }
+  localConnection(id) {
+    if (
+      this.binding?.id === id ||
+      (this.legacyGroup && legacyId(this.legacyGroup) === id)
+    )
+      return "当前仓库已绑定";
+    const scope = bindingScope({ id, owner: this.profile.key });
+    return this.deviceStorage.getItem(this.claimKey(scope))
+      ? "本机其他仓库已绑定"
+      : "";
+  }
+  async deleteCloudFiles(id, paths, restore = false) {
+    if (this.closed) throw new Error("插件已关闭");
+    if (!restore && this.localConnection(id)) throw new Error("请先解除绑定");
+    const dir = "/apps/" + this.appName + "/";
+    const safe =
+      paths.length &&
+      paths.every((path) => {
+        const record = addToCatalog(new Map(), { path });
+        return (
+          record &&
+          record.id === id &&
+          path === dir + record.name &&
+          (restore ? record.kind === "trash" : record.kind !== "retired")
+        );
+      });
+    if (!safe) throw new Error("删除范围与目标云端仓库不符");
+    const entry = this.directory.get(id);
+    if (!entry?.trashed || (restore ? entry.retired : !entry.retired))
+      throw new Error("仓库状态已变化，请刷新后核对");
+    const { result } = await json(
+      "删除网盘文件",
+      endpoint(xpan, {
+        method: "filemanager",
+        opera: "delete",
+        access_token: this.session.token,
+      }),
+      postForm({ async: "0", filelist: JSON.stringify(paths) }),
+    );
+    if (result.taskid) throw new Error("网盘正在异步处理，请稍后刷新核对结果");
+    if (
+      result.errno !== 0 ||
+      !Array.isArray(result.info) ||
+      result.info.length !== paths.length ||
+      result.info.some(
+        (item) => item.errno !== 0 || !paths.includes(item.path),
+      ) ||
+      new Set(result.info.map((item) => item.path)).size !== paths.length
+    )
+      throw new Error("网盘未确认所有文件均已删除，请刷新核对剩余文件");
   }
   async publishMarker(id, name) {
     const marker = markerFile(id, name);
@@ -631,6 +693,8 @@ module.exports = class VaultSync extends Plugin {
     await this.refreshDirectory();
     if (!this.binding || !this.directory.has(this.binding.id))
       throw new Error("未找到原云端编号，请核对绑定");
+    if (this.directory.get(this.binding.id).trashed)
+      throw new Error("云端仓库已移入回收站或已删除，不能恢复绑定");
     const scope = this.scope();
     if (
       Object.keys(this.history).some(
@@ -656,6 +720,8 @@ module.exports = class VaultSync extends Plugin {
     if (existing) {
       const item = this.directory.get(id);
       if (!item) throw new Error("找不到该云端仓库，请刷新后重试");
+      if (item.trashed)
+        throw new Error("该云端仓库已移入回收站或已删除，无法绑定");
       if (!item.name && legacyId(group) !== id)
         throw new Error("原同步组名称与仓库编号不符");
       name = item.name || vaultName(group);
@@ -694,7 +760,7 @@ module.exports = class VaultSync extends Plugin {
     this.persist();
     return this.start();
   }
-  async list(dir, prefix, token, previous) {
+  async list(dir, prefix, token, previous, collect) {
     const directory = previous ? this.directory : new Map();
     const groups = previous?.groups || new Map();
     const changed = new Set();
@@ -702,6 +768,7 @@ module.exports = class VaultSync extends Plugin {
     let newest = previous?.newest || 0;
     let recent;
     for (let start = 0; ; start += pageSize) {
+      if (this.closed) throw new Error("插件已关闭");
       const url = endpoint(xpan, {
         method: "list",
         access_token: token,
@@ -726,22 +793,14 @@ module.exports = class VaultSync extends Plugin {
           .map((file) => file.fs_id)
           .join(",");
       for (const file of files) {
-        if (
-          file.isdir ||
-          (file.server_filename &&
-            file.path &&
-            file.path !== dir + "/" + file.server_filename)
-        )
-          continue;
-        addToCatalog(directory, file);
+        if (file.isdir) continue;
+        const name = file.server_filename || file.path?.split("/").pop();
+        if (!name || (file.path && file.path !== dir + "/" + name)) continue;
+        const record = addToCatalog(directory, file);
+        if (record && collect) collect(record, file);
         if (!prefix) continue;
         newest = Math.max(newest, Number(file.server_mtime) || 0);
-        const name = file.server_filename || file.path?.split("/").pop();
-        if (
-          !name?.startsWith(prefix) ||
-          (file.path && file.path !== dir + "/" + name)
-        )
-          continue;
+        if (!name.startsWith(prefix)) continue;
         const match =
           /^([a-f0-9]{32})-([a-f0-9]{32})-([a-f0-9]{32})\.bin$/.exec(
             name.slice(prefix.length),
@@ -766,6 +825,10 @@ module.exports = class VaultSync extends Plugin {
     }
     this.directory = directory;
     this.loadedDirectory = true;
+    if (this.binding && directory.get(this.binding.id)?.trashed && this.auto) {
+      this.resetSync();
+      this.persist();
+    }
     return {
       groups,
       newest,
@@ -818,12 +881,17 @@ module.exports = class VaultSync extends Plugin {
     const state = (this.history[scope] ||= {});
     const cached =
       mode !== "full" && this.cache?.scope === scope ? this.cache : null;
-    // Local revisions have immutable names. Publish immediately using the last known parent.
-    const listing =
-      mode === "edit" && cached
-        ? { ...cached, full: false, changed: new Set() }
-        : await this.list(dir, prefix, token, cached);
-    if (mode !== "edit" || !cached) this.lastCheck = Date.now();
+    // Check the latest control markers even for an edit with a warm cache.
+    const listing = await this.list(dir, prefix, token, cached);
+    const remote = this.directory.get(this.binding.id);
+    if (remote?.trashed || (!remote && Object.keys(state).length)) {
+      this.resetSync();
+      this.persist();
+      throw new Error(
+        "云端仓库已移入回收站、已删除或不可用，已暂停同步并保留本地文件",
+      );
+    }
+    this.lastCheck = Date.now();
     const { groups, changed, full } = listing;
     if (full && !this.directory.get(this.binding.id)?.name) {
       await this.publishMarker(this.binding.id, this.binding.name);
