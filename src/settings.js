@@ -2,6 +2,7 @@ import { Modal, Notice, PluginSettingTab, Setting } from "obsidian";
 import { CloudManager } from "./manager-view";
 import { readQR } from "./pairing";
 import { legacyId } from "./catalog";
+import { normalizeExcluded } from "./addon-files";
 
 const defaultGroup = legacyId("我的笔记");
 
@@ -276,6 +277,7 @@ export class NetdiskSettingsTab extends PluginSettingTab {
       p.needsReview,
       p.profile?.key,
       p.auto,
+      p.syncAddons,
       p.loadedDirectory,
       Array.from(p.directory.values()),
     ]);
@@ -286,6 +288,11 @@ export class NetdiskSettingsTab extends PluginSettingTab {
   }
   hide() {
     this.refreshAttempted = false;
+    const p = this.plugin;
+    if (p.auto && p.syncAddons && p.binding && !p.needsReview && !p.closed) {
+      p.addonRescan = true;
+      p.runAuto("resume");
+    }
   }
   display() {
     const { containerEl: el, plugin: p } = this;
@@ -410,6 +417,37 @@ export class NetdiskSettingsTab extends PluginSettingTab {
               p.planPoll();
             }),
         );
+        new Setting(el)
+          .setName("同步其他插件")
+          .setDesc(
+            "同步其他第三方插件的版本、设置（data.json）和启停状态。本插件自身始终不同步。设置文件以明文保存在百度网盘，含敏感密钥的插件请加入排除列表。",
+          )
+          .addToggle((toggle) =>
+            toggle.setValue(p.syncAddons).onChange((value) => {
+              p.syncAddons = value;
+              if (value) p.addonRescan = true;
+              p.persist();
+              this.display();
+            }),
+          );
+        if (p.syncAddons) {
+          new Setting(el)
+            .setName("排除的插件 ID")
+            .setDesc(
+              "用逗号或换行分隔插件目录名，排除列表中的插件不会上传、下载或同步卸载。",
+            )
+            .addTextArea((field) => {
+              field.inputEl.spellcheck = false;
+              field
+                .setPlaceholder("例如：obsidian-git, copilot")
+                .setValue((p.excludedAddons || []).join(", "))
+                .onChange((value) => {
+                  p.excludedAddons = normalizeExcluded(value);
+                  p.addonRescan = true;
+                  p.persist();
+                });
+            });
+        }
       }
       heading("云端仓库");
       button(

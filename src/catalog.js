@@ -4,6 +4,8 @@ const marker = /^bvs1-([0-9a-f]{32})-([A-Za-z0-9_-]{1,128})\.json$/;
 const control = /^bvs2-(trash|retired)-([0-9a-f]{32})\.json$/;
 const revision =
   /^obs1-([0-9a-f]{32})-([0-9a-f]{32})-[0-9a-f]{32}-[0-9a-f]{32}\.bin$/;
+const addonRevision =
+  /^bvs3-([0-9a-f]{32})-([0-9a-f]{32})-[0-9a-f]{32}-[0-9a-f]{32}\.bin$/;
 const encoder = new TextEncoder();
 
 export function base64url(bytes) {
@@ -60,9 +62,16 @@ export function addToCatalog(catalog, file) {
   const state = control.exec(name);
   const descriptor = marker.exec(name);
   const version = !descriptor && revision.exec(name);
-  if (!descriptor && !version && !state) return;
-  const id = state ? state[2] : (descriptor || version)[1];
-  const kind = state ? state[1] : descriptor ? "marker" : "revision";
+  const addon = !descriptor && !version && addonRevision.exec(name);
+  if (!descriptor && !version && !addon && !state) return;
+  const id = state ? state[2] : (descriptor || version || addon)[1];
+  const kind = state
+    ? state[1]
+    : descriptor
+      ? "marker"
+      : addon
+        ? "addon"
+        : "revision";
   const entry = catalog.get(id) || { id, name: "", updated: 0 };
   if (state) {
     entry.trashed = true;

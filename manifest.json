@@ -1,7 +1,7 @@
 {
   "id": "baidu-vault-sync",
   "name": "Baidu Vault Sync",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "minAppVersion": "1.8.7",
   "description": "Connect multiple vaults to your Baidu Netdisk account, pair devices and sync notes and attachments with conflict copies.",
   "author": "Zeno-007",

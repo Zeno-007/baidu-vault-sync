@@ -12,11 +12,17 @@ const md5 = (value) => crypto.createHash("md5").update(value).digest("hex");
 const requests = [];
 const files = new Map(),
   pending = new Map();
+const notices = [];
 const obs = {
   Plugin: class {},
   Modal: class {},
   PluginSettingTab: class {},
-  Notice: class {},
+  Platform: { isMobile: false },
+  Notice: class {
+    constructor(msg) {
+      notices.push(String(msg));
+    }
+  },
   async requestUrl(req) {
     const url = new URL(req.url),
       q = url.searchParams,
@@ -103,9 +109,10 @@ const obs = {
     if (method === "create") {
       const path = form.get("path");
       assert.equal(pending.get(path).length, Number(form.get("size")));
+      const id = ++seq;
       files.set(path, {
-        id: files.size + 1,
-        time: ++seq,
+        id,
+        time: id,
         data: pending.get(path),
       });
       return ok({ errno: 0 });
@@ -146,10 +153,218 @@ function sharedStorage() {
     removeItem: (key) => entries.delete(key),
   };
 }
+function createVirtualAddonEnv(options = {}) {
+  const fsMap = options.fs || new Map();
+  const configDir = options.configDir || ".obsidian";
+  const normalize = (p) => String(p || "").replace(/\\/g, "/").replace(/^\/+/, "").replace(/\/+$/, "");
+  const dirs = new Set(["", configDir, configDir + "/plugins"]);
+  const markParents = (p) => {
+    const parts = normalize(p).split("/");
+    parts.pop();
+    let cur = "";
+    for (const part of parts) {
+      cur = cur ? cur + "/" + part : part;
+      dirs.add(cur);
+    }
+  };
+  for (const key of fsMap.keys()) markParents(key);
+
+  const adapter = {
+    async exists(p) {
+      const norm = normalize(p);
+      if (fsMap.has(norm) || dirs.has(norm)) return true;
+      const prefix = norm + "/";
+      for (const k of fsMap.keys()) if (k.startsWith(prefix)) return true;
+      for (const d of dirs) if (d.startsWith(prefix)) return true;
+      return false;
+    },
+    async list(dir) {
+      const norm = normalize(dir);
+      const prefix = norm ? norm + "/" : "";
+      const fileSet = new Set();
+      const folderSet = new Set();
+      for (const k of fsMap.keys()) {
+        if (!k.startsWith(prefix)) continue;
+        const rest = k.slice(prefix.length);
+        const slash = rest.indexOf("/");
+        if (slash === -1) fileSet.add(k);
+        else folderSet.add(prefix + rest.slice(0, slash));
+      }
+      for (const d of dirs) {
+        if (!d || d === norm || !d.startsWith(prefix)) continue;
+        const rest = d.slice(prefix.length);
+        const slash = rest.indexOf("/");
+        folderSet.add(prefix + (slash === -1 ? rest : rest.slice(0, slash)));
+      }
+      return { files: [...fileSet], folders: [...folderSet] };
+    },
+    async read(p) {
+      const buf = fsMap.get(normalize(p));
+      if (!buf) throw new Error("ENOENT: " + p);
+      return buf.toString("utf8");
+    },
+    async readBinary(p) {
+      const buf = fsMap.get(normalize(p));
+      if (!buf) throw new Error("ENOENT: " + p);
+      return Uint8Array.from(buf).buffer;
+    },
+    async write(p, text) {
+      const norm = normalize(p);
+      markParents(norm);
+      fsMap.set(norm, Buffer.from(text, "utf8"));
+    },
+    async writeBinary(p, buf) {
+      const norm = normalize(p);
+      markParents(norm);
+      fsMap.set(norm, Buffer.from(buf));
+    },
+    async mkdir(dir) {
+      const norm = normalize(dir);
+      const parts = norm.split("/");
+      let cur = "";
+      for (const part of parts) {
+        cur = cur ? cur + "/" + part : part;
+        dirs.add(cur);
+      }
+    },
+    async remove(p) {
+      fsMap.delete(normalize(p));
+    },
+    async rmdir(dir) {
+      const norm = normalize(dir);
+      const prefix = norm + "/";
+      for (const k of [...fsMap.keys()]) {
+        if (k === norm || k.startsWith(prefix)) fsMap.delete(k);
+      }
+      for (const d of [...dirs]) {
+        if (d === norm || d.startsWith(prefix)) dirs.delete(d);
+      }
+    },
+  };
+
+  const runtimeLog = [];
+  const failReloadIds = new Set(options.failReloadIds || []);
+  const enabledPlugins = new Set(["baidu-vault-sync"]);
+  const manifests = {};
+  const loadedPlugins = {};
+
+  const syncCommunityFile = async () => {
+    await adapter.write(
+      configDir + "/community-plugins.json",
+      JSON.stringify([...enabledPlugins], null, 2) + "\n",
+    );
+  };
+
+  const manager = {
+    manifests,
+    enabledPlugins,
+    plugins: loadedPlugins,
+    runtimeLog,
+    failReloadIds,
+    async loadManifests() {
+      runtimeLog.push("loadManifests");
+      for (const k of Object.keys(manifests)) delete manifests[k];
+      const { folders } = await adapter.list(configDir + "/plugins");
+      for (const folder of folders) {
+        const mPath = folder + "/manifest.json";
+        if (!(await adapter.exists(mPath))) continue;
+        try {
+          const parsed = JSON.parse(await adapter.read(mPath));
+          if (parsed?.id) manifests[parsed.id] = parsed;
+        } catch {}
+      }
+    },
+    async enablePlugin(id) {
+      runtimeLog.push("enable:" + id);
+      if (failReloadIds.has(id)) throw new Error("mock reload error");
+      const mPath = configDir + "/plugins/" + id + "/manifest.json";
+      if (!(await adapter.exists(mPath))) throw new Error("missing manifest");
+      const manifest = JSON.parse(await adapter.read(mPath));
+      const dPath = configDir + "/plugins/" + id + "/data.json";
+      const dataText = (await adapter.exists(dPath)) ? await adapter.read(dPath) : null;
+      loadedPlugins[id] = { manifest, dataText };
+    },
+    async enablePluginAndSave(id) {
+      enabledPlugins.add(id);
+      await syncCommunityFile();
+      await this.enablePlugin(id);
+    },
+    async disablePlugin(id) {
+      runtimeLog.push("disable:" + id);
+      delete loadedPlugins[id];
+    },
+    async disablePluginAndSave(id) {
+      enabledPlugins.delete(id);
+      await syncCommunityFile();
+      await this.disablePlugin(id);
+    },
+  };
+
+  // 初始化默认本插件目录与 community-plugins.json
+  const selfDir = configDir + "/plugins/baidu-vault-sync";
+  if (!fsMap.has(selfDir + "/manifest.json")) {
+    fsMap.set(
+      selfDir + "/manifest.json",
+      Buffer.from(JSON.stringify({ id: "baidu-vault-sync", version: "0.6.0" })),
+    );
+    fsMap.set(selfDir + "/main.js", Buffer.from("// self"));
+    fsMap.set(selfDir + "/data.json", Buffer.from(JSON.stringify({ localOnly: Math.random() })));
+    markParents(selfDir + "/manifest.json");
+  }
+  if (!fsMap.has(configDir + "/community-plugins.json")) {
+    fsMap.set(
+      configDir + "/community-plugins.json",
+      Buffer.from(JSON.stringify(["baidu-vault-sync"], null, 2)),
+    );
+  } else {
+    enabledPlugins.clear();
+    for (const id of JSON.parse(fsMap.get(configDir + "/community-plugins.json").toString("utf8"))) {
+      enabledPlugins.add(id);
+    }
+  }
+
+  const installPlugin = async (id, { version = "1.0.0", isDesktopOnly = false, main = "module.exports = {};", styles = "", extraFiles = {}, dataJson = undefined, enabled = true } = {}) => {
+    const dir = configDir + "/plugins/" + id;
+    await adapter.mkdir(dir);
+    await adapter.write(
+      dir + "/manifest.json",
+      JSON.stringify({ id, name: id, version, isDesktopOnly }),
+    );
+    await adapter.write(dir + "/main.js", main);
+    if (styles) await adapter.write(dir + "/styles.css", styles);
+    for (const [rel, content] of Object.entries(extraFiles)) {
+      const full = dir + "/" + rel;
+      const slash = full.lastIndexOf("/");
+      if (slash > 0) await adapter.mkdir(full.slice(0, slash));
+      if (Buffer.isBuffer(content) || content instanceof Uint8Array) {
+        await adapter.writeBinary(full, Uint8Array.from(content).buffer);
+      } else {
+        await adapter.write(full, String(content));
+      }
+    }
+    if (dataJson !== undefined) {
+      await adapter.write(
+        dir + "/data.json",
+        typeof dataJson === "string" ? dataJson : JSON.stringify(dataJson),
+      );
+    }
+    if (enabled) {
+      enabledPlugins.add(id);
+      await syncCommunityFile();
+      await manager.loadManifests();
+      await manager.enablePlugin(id);
+    }
+  };
+
+  return { fsMap, configDir, adapter, manager, installPlugin, syncCommunityFile };
+}
+
 async function device(group = "test", options = {}) {
   const storage = options.storage || new Map();
   const data = options.data || new Map(),
     p = new Sync();
+  const addonEnv = options.withAddons ? createVirtualAddonEnv(options) : null;
+  let savedHistory = options.history || {};
   const file = (path) => ({
     path,
     extension: path.split(".").pop(),
@@ -158,6 +373,8 @@ async function device(group = "test", options = {}) {
   const events = new (require("events").EventEmitter)();
   const vault = {
     getName: () => "test",
+    configDir: addonEnv ? addonEnv.configDir : undefined,
+    adapter: addonEnv ? addonEnv.adapter : undefined,
     on: events.on.bind(events),
     trash: async (f) => {
       p.trash.set(f.path, data.get(f.path));
@@ -179,14 +396,18 @@ async function device(group = "test", options = {}) {
   Object.assign(p, {
     app: {
       vault,
+      plugins: addonEnv ? addonEnv.manager : undefined,
       loadLocalStorage: (k) => storage.get(k) ?? null,
       saveLocalStorage: (k, v) =>
         v === null ? storage.delete(k) : storage.set(k, v),
       workspace: { onLayoutReady: (fn) => fn(), on: events.on.bind(events) },
     },
+    manifest: { id: "baidu-vault-sync" },
+    isMobile: Boolean(options.isMobile),
+    addonEnv,
     events,
     trash: new Map(),
-    loadData: async () => options.history || {},
+    loadData: async () => savedHistory,
     storage,
     registerObsidianProtocolHandler(name, handler) {
       this.protocol = handler;
@@ -204,7 +425,9 @@ async function device(group = "test", options = {}) {
     appName: "笔记",
     appKey: "test",
     group: "test",
-    saveData: async () => {},
+    saveData: async (next) => {
+      savedHistory = next;
+    },
     data,
   });
   window.localStorage = options.profile || sharedStorage();
@@ -530,7 +753,8 @@ async function testVaultManagement() {
     "-" +
     md5(oldVersion) +
     ".bin";
-  files.set(oldFile, { id: files.size + 1, time: ++seq, data: oldVersion });
+  const oldFileId = ++seq;
+  files.set(oldFile, { id: oldFileId, time: oldFileId, data: oldVersion });
   const legacyKey = "baidu-sync-v1:test:undefined:";
   const storage = new Map([
     [
@@ -900,6 +1124,7 @@ async function testVaultManagement() {
   );
 
   await testCloudManager();
+  await testAddonSync();
   const d = await device("独立");
   await d.sync();
   assert.equal(d.data.size, 0);
@@ -914,3 +1139,349 @@ async function testVaultManagement() {
   console.error(e);
   process.exitCode = 1;
 });
+
+async function testAddonSync() {
+  const deskA = await device(null, { withAddons: true });
+  const deskB = await device(null, { withAddons: true });
+  const mobile = await device(null, { withAddons: true, isMobile: true });
+  const customDirDesk = await device(null, {
+    withAddons: true,
+    configDir: ".obsidian-work",
+  });
+  const disabledAddonDesk = await device(null, { withAddons: true });
+  disabledAddonDesk.syncAddons = false;
+
+  // 1. 桌面端 A 同时拥有笔记、普通插件、附属资源、设置与本插件自身
+  deskA.data.set("欢迎.md", Buffer.from("笔记与插件同传"));
+  await deskA.addonEnv.installPlugin("dataview", {
+    version: "1.0.0",
+    main: "console.log('dv-1.0.0');",
+    styles: ".dv { color: red; }",
+    extraFiles: {
+      "assets/icon.svg": "<svg/>",
+      "debug.log": "ignored log",
+      ".hotreload": "ignored hidden",
+    },
+    dataJson: { queryPrefix: "=", refreshInterval: 2500 },
+    enabled: true,
+  });
+  const selfDataBeforeB = deskB.addonEnv.fsMap
+    .get(".obsidian/plugins/baidu-vault-sync/data.json")
+    .toString("utf8");
+
+  await deskA.bindVault({ name: "含插件仓库" });
+  const vaultId = deskA.binding.id;
+
+  // 确认不会上传本插件自身或忽略的日志/隐藏文件
+  const selfPkgKey = md5("addon:pkg:baidu-vault-sync");
+  assert(
+    ![...files.keys()].some((p) =>
+      p.includes("bvs3-" + vaultId + "-" + selfPkgKey),
+    ),
+  );
+
+  // 2. 桌面端 B 首次连接并同步：同时获得笔记、插件版本、设置、附属文件与启用状态
+  await deskB.bindVault({ id: vaultId });
+  assert.equal(deskB.data.get("欢迎.md").toString(), "笔记与插件同传");
+  assert.equal(
+    deskB.addonEnv.fsMap.get(".obsidian/plugins/dataview/main.js").toString(),
+    "console.log('dv-1.0.0');",
+  );
+  assert.equal(
+    deskB.addonEnv.fsMap.get(".obsidian/plugins/dataview/styles.css").toString(),
+    ".dv { color: red; }",
+  );
+  assert.equal(
+    deskB.addonEnv.fsMap.get(".obsidian/plugins/dataview/assets/icon.svg").toString(),
+    "<svg/>",
+  );
+  assert(!deskB.addonEnv.fsMap.has(".obsidian/plugins/dataview/debug.log"));
+  assert(!deskB.addonEnv.fsMap.has(".obsidian/plugins/dataview/.hotreload"));
+  assert.deepEqual(
+    JSON.parse(
+      deskB.addonEnv.fsMap.get(".obsidian/plugins/dataview/data.json").toString(),
+    ),
+    { queryPrefix: "=", refreshInterval: 2500 },
+  );
+  assert(deskB.addonEnv.manager.enabledPlugins.has("dataview"));
+  assert.equal(deskB.addonEnv.manager.plugins.dataview.manifest.version, "1.0.0");
+  // 本插件自身配置未受影响且仍处于启用态
+  assert.equal(
+    deskB.addonEnv.fsMap
+      .get(".obsidian/plugins/baidu-vault-sync/data.json")
+      .toString("utf8"),
+    selfDataBeforeB,
+  );
+  assert(deskB.addonEnv.manager.enabledPlugins.has("baidu-vault-sync"));
+
+  // 3. 插件版本升级 + 清理旧版残留资源 + 前台增量 poll 实时接收 + 自动热重载
+  await deskA.addonEnv.adapter.remove(".obsidian/plugins/dataview/assets/icon.svg");
+  await deskA.addonEnv.installPlugin("dataview", {
+    version: "2.0.0",
+    main: "console.log('dv-2.0.0');",
+    styles: ".dv { color: blue; }",
+    extraFiles: { "assets/engine.wasm": Buffer.from([0, 97, 115, 109]) },
+    dataJson: { queryPrefix: "=", refreshInterval: 2500 },
+    enabled: true,
+  });
+  deskB.addonEnv.manager.runtimeLog.length = 0;
+  await deskA.sync();
+  await deskB.runAuto("poll");
+  assert.equal(
+    deskB.addonEnv.fsMap.get(".obsidian/plugins/dataview/main.js").toString(),
+    "console.log('dv-2.0.0');",
+  );
+  assert(!deskB.addonEnv.fsMap.has(".obsidian/plugins/dataview/assets/icon.svg"));
+  assert.deepEqual(
+    deskB.addonEnv.fsMap.get(".obsidian/plugins/dataview/assets/engine.wasm"),
+    Buffer.from([0, 97, 115, 109]),
+  );
+  assert.equal(deskB.addonEnv.manager.plugins.dataview.manifest.version, "2.0.0");
+  assert(deskB.addonEnv.manager.runtimeLog.includes("disable:dataview"));
+  assert(deskB.addonEnv.manager.runtimeLog.includes("enable:dataview"));
+
+  // 4. 两端离线各自安装不同插件 -> 启停状态自动无冲突合并
+  await deskA.addonEnv.installPlugin("plugin-alpha", {
+    version: "1.0.0",
+    main: "alpha",
+    enabled: true,
+  });
+  await deskB.addonEnv.installPlugin("plugin-beta", {
+    version: "1.0.0",
+    main: "beta",
+    dataJson: { betaFlag: true },
+    enabled: true,
+  });
+  await deskA.sync();
+  await deskB.sync();
+  await deskA.sync();
+  for (const d of [deskA, deskB]) {
+    assert(d.addonEnv.manager.enabledPlugins.has("dataview"));
+    assert(d.addonEnv.manager.enabledPlugins.has("plugin-alpha"));
+    assert(d.addonEnv.manager.enabledPlugins.has("plugin-beta"));
+    assert(d.addonEnv.fsMap.has(".obsidian/plugins/plugin-alpha/main.js"));
+    assert(d.addonEnv.fsMap.has(".obsidian/plugins/plugin-beta/main.js"));
+  }
+
+  // 5. 插件设置 data.json 并发修改 -> 保留冲突副本且主版本一致收敛
+  await deskA.addonEnv.adapter.write(
+    ".obsidian/plugins/dataview/data.json",
+    JSON.stringify({ theme: "dark", from: "A" }),
+  );
+  await deskB.addonEnv.adapter.write(
+    ".obsidian/plugins/dataview/data.json",
+    JSON.stringify({ theme: "light", from: "B" }),
+  );
+  await deskA.sync();
+  await deskB.sync();
+  await deskA.sync();
+  assert.equal(
+    deskA.addonEnv.fsMap.get(".obsidian/plugins/dataview/data.json").toString(),
+    deskB.addonEnv.fsMap.get(".obsidian/plugins/dataview/data.json").toString(),
+  );
+  const conflictFilesA = [...deskA.addonEnv.fsMap.keys()].filter((p) =>
+    p.startsWith(".obsidian/plugins/dataview/data.sync-conflict-"),
+  );
+  const conflictFilesB = [...deskB.addonEnv.fsMap.keys()].filter((p) =>
+    p.startsWith(".obsidian/plugins/dataview/data.sync-conflict-"),
+  );
+  assert.equal(conflictFilesA.length, 1);
+  assert.equal(conflictFilesB.length, 1);
+  const countAfterConflict = files.size;
+  await deskA.sync();
+  await deskB.sync();
+  assert.equal(files.size, countAfterConflict);
+
+  // 6. 桌面端专属插件（isDesktopOnly: true）与手机端互操作
+  await deskA.addonEnv.installPlugin("desktop-terminal", {
+    version: "1.2.0",
+    isDesktopOnly: true,
+    main: "require('child_process')",
+    dataJson: { shell: "pwsh" },
+    enabled: true,
+  });
+  await deskA.sync();
+  await mobile.bindVault({ id: vaultId });
+  assert(mobile.addonEnv.fsMap.has(".obsidian/plugins/desktop-terminal/main.js"));
+  assert(mobile.addonEnv.manager.enabledPlugins.has("dataview"));
+  // 手机端绝不启用桌面端专属插件，也不写入 community-plugins.json
+  assert(!mobile.addonEnv.manager.enabledPlugins.has("desktop-terminal"));
+  assert(!mobile.addonEnv.manager.plugins["desktop-terminal"]);
+  const mobileCommunity = JSON.parse(
+    mobile.addonEnv.fsMap.get(".obsidian/community-plugins.json").toString(),
+  );
+  assert(!mobileCommunity.includes("desktop-terminal"));
+  // 手机端再全量同步，绝不反向覆盖桌面端启用状态
+  const filesBeforeMobileResync = files.size;
+  await mobile.sync();
+  assert.equal(files.size, filesBeforeMobileResync);
+  // 另一台桌面端同步后自动安装并启用该桌面插件
+  await deskB.sync();
+  assert(deskB.addonEnv.manager.enabledPlugins.has("desktop-terminal"));
+  assert(deskB.addonEnv.manager.plugins["desktop-terminal"]);
+
+  // 7. 自定义 configDir 仓库兼容
+  await customDirDesk.bindVault({ id: vaultId });
+  assert(
+    customDirDesk.addonEnv.fsMap.has(
+      ".obsidian-work/plugins/dataview/manifest.json",
+    ),
+  );
+  assert(customDirDesk.addonEnv.manager.enabledPlugins.has("desktop-terminal"));
+
+  // 8. 关闭 syncAddons 开关后仅同步笔记，不同步插件
+  await disabledAddonDesk.bindVault({ id: vaultId });
+  assert.equal(
+    disabledAddonDesk.data.get("欢迎.md").toString(),
+    "笔记与插件同传",
+  );
+  assert(
+    !disabledAddonDesk.addonEnv.fsMap.has(
+      ".obsidian/plugins/dataview/manifest.json",
+    ),
+  );
+
+  // 9. 禁用/启用状态同步
+  await deskA.addonEnv.manager.disablePluginAndSave("plugin-alpha");
+  await deskA.sync();
+  await deskB.sync();
+  assert(!deskB.addonEnv.manager.enabledPlugins.has("plugin-alpha"));
+  assert(deskB.addonEnv.fsMap.has(".obsidian/plugins/plugin-alpha/main.js"));
+  await deskA.addonEnv.manager.enablePluginAndSave("plugin-alpha");
+  await deskA.sync();
+  await deskB.sync();
+  assert(deskB.addonEnv.manager.enabledPlugins.has("plugin-alpha"));
+
+  // 10. 排除插件 ID 列表（不上传敏感插件、不误传播卸载）
+  deskA.excludedAddons = ["secret-ai"];
+  await deskA.addonEnv.installPlugin("secret-ai", {
+    version: "1.0.0",
+    dataJson: { apiKey: "sk-never-upload" },
+    enabled: true,
+  });
+  await deskA.sync();
+  await deskB.sync();
+  assert(!deskB.addonEnv.fsMap.has(".obsidian/plugins/secret-ai/manifest.json"));
+
+  deskB.excludedAddons = ["plugin-alpha"];
+  await deskB.addonEnv.manager.disablePluginAndSave("plugin-alpha");
+  await deskB.addonEnv.adapter.rmdir(".obsidian/plugins/plugin-alpha");
+  await deskB.sync();
+  await deskA.sync();
+  // deskA 的 plugin-alpha 不应受到 deskB 排除并卸载的影响
+  assert(deskA.addonEnv.fsMap.has(".obsidian/plugins/plugin-alpha/main.js"));
+  assert(deskA.addonEnv.manager.enabledPlugins.has("plugin-alpha"));
+
+  // 11. 同步卸载插件 -> 另一端禁用并完整备份至 .trash，之后支持重新安装
+  await deskB.addonEnv.adapter.write(
+    ".obsidian/plugins/plugin-beta/data.json",
+    JSON.stringify({ betaFlag: false, localUnsaved: "keep-in-trash" }),
+  );
+  await deskA.addonEnv.manager.disablePluginAndSave("plugin-beta");
+  await deskA.addonEnv.adapter.rmdir(".obsidian/plugins/plugin-beta");
+  await deskA.sync();
+  await deskB.sync();
+  assert(!deskB.addonEnv.manager.enabledPlugins.has("plugin-beta"));
+  assert(!deskB.addonEnv.fsMap.has(".obsidian/plugins/plugin-beta/manifest.json"));
+  const trashedBetaData = [...deskB.addonEnv.fsMap.entries()].find(
+    ([path]) =>
+      path.startsWith(".trash/baidu-vault-sync-plugins/plugin-beta-") &&
+      path.endsWith("/data.json"),
+  );
+  assert(trashedBetaData);
+  assert.deepEqual(JSON.parse(trashedBetaData[1].toString()), {
+    betaFlag: false,
+    localUnsaved: "keep-in-trash",
+  });
+
+  // 卸载后再重新安装并启用
+  await deskA.addonEnv.installPlugin("plugin-beta", {
+    version: "2.0.0",
+    main: "beta-v2",
+    dataJson: { reinstalled: true },
+    enabled: true,
+  });
+  await deskA.sync();
+  await deskB.sync();
+  assert(deskB.addonEnv.manager.enabledPlugins.has("plugin-beta"));
+  assert.equal(deskB.addonEnv.manager.plugins["plugin-beta"].manifest.version, "2.0.0");
+  assert.deepEqual(
+    JSON.parse(
+      deskB.addonEnv.fsMap.get(".obsidian/plugins/plugin-beta/data.json").toString(),
+    ),
+    { reinstalled: true },
+  );
+
+  // 11.5 损坏的本地插件目录（缺失 manifest.json）应被安全跳过，绝不误判为卸载
+  await deskA.addonEnv.adapter.remove(".obsidian/plugins/plugin-alpha/manifest.json");
+  const badDirSummary = await deskA.sync();
+  assert.match(badDirSummary, /跳过 1/);
+  await customDirDesk.sync();
+  assert(
+    customDirDesk.addonEnv.fsMap.has(
+      ".obsidian-work/plugins/plugin-alpha/main.js",
+    ),
+  );
+  assert(customDirDesk.addonEnv.manager.enabledPlugins.has("plugin-alpha"));
+  // 恢复 manifest.json 以便后续验证
+  await deskA.addonEnv.adapter.write(
+    ".obsidian/plugins/plugin-alpha/manifest.json",
+    JSON.stringify({ id: "plugin-alpha", name: "plugin-alpha", version: "1.0.0", isDesktopOnly: false }),
+  );
+
+  // 11.6 单独删除插件 data.json 同步：对端备份到 .trash 并移除原设置文件
+  await deskA.addonEnv.adapter.remove(".obsidian/plugins/plugin-beta/data.json");
+  await deskA.sync();
+  await deskB.sync();
+  assert(!deskB.addonEnv.fsMap.has(".obsidian/plugins/plugin-beta/data.json"));
+  assert(
+    [...deskB.addonEnv.fsMap.keys()].some((p) =>
+      p.startsWith(".trash/baidu-vault-sync-plugins/plugin-beta-data-"),
+    ),
+  );
+
+  // 12. 某插件不支持热重载时优雅降级并弹出重启提示
+  deskB.addonEnv.manager.failReloadIds.add("dataview");
+  notices.length = 0;
+  await deskA.addonEnv.adapter.write(
+    ".obsidian/plugins/dataview/data.json",
+    JSON.stringify({ theme: "solarized", v: 3 }),
+  );
+  await deskA.sync();
+  const reloadSummary = await deskB.sync();
+  assert.match(reloadSummary, /重启生效/);
+  assert(notices.some((msg) => msg.includes("dataview") && msg.includes("重启 Obsidian")));
+  assert.deepEqual(
+    JSON.parse(
+      deskB.addonEnv.fsMap.get(".obsidian/plugins/dataview/data.json").toString(),
+    ),
+    { theme: "solarized", v: 3 },
+  );
+
+  // 13. 云端仓库管理统计与彻底删除应完整清理所有 bvs3- 插件版本文件
+  for (const d of [deskA, deskB, mobile, customDirDesk, disabledAddonDesk]) {
+    d.unlink();
+  }
+  const managerClient = await device(null);
+  const managed = (await managerClient.getManagedVaults()).find(
+    (v) => v.id === vaultId,
+  );
+  assert(managed && managed.versions > 5 && managed.bytes > 0);
+  await managerClient.manageCloudVault(managed, "trash");
+  const inTrash = (await managerClient.getManagedVaults()).find(
+    (v) => v.id === vaultId,
+  );
+  await managerClient.manageCloudVault(inTrash, "purge", vaultId.slice(0, 8));
+  assert(
+    ![...files.keys()].some(
+      (p) =>
+        p.startsWith("/apps/笔记/obs1-" + vaultId + "-") ||
+        p.startsWith("/apps/笔记/bvs3-" + vaultId + "-"),
+    ),
+  );
+  assert(files.has("/apps/笔记/bvs2-retired-" + vaultId + ".json"));
+
+  console.log(
+    "PASS: third-party plugin sync (versions, settings, conflicts, desktop-only on mobile, custom configDir, exclusions, trash on uninstall, reinstall, reload fallback, cloud purge)",
+  );
+}

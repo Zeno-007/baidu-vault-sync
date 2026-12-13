@@ -35,7 +35,10 @@ async function inventory(plugin, verifyAccount = false) {
       a.path < b.path ? -1 : 1,
     );
     const data = records.filter(
-      (record) => record.kind === "marker" || record.kind === "revision",
+      (record) =>
+        record.kind === "marker" ||
+        record.kind === "revision" ||
+        record.kind === "addon",
     );
     const entry = plugin.directory.get(id);
     // A retired ID survives deletion as a tiny, nameless sync stop marker.
@@ -44,7 +47,9 @@ async function inventory(plugin, verifyAccount = false) {
       ...entry,
       owner: account.key,
       connection: plugin.localConnection(id),
-      versions: data.filter((r) => r.kind === "revision").length,
+      versions: data.filter(
+        (r) => r.kind === "revision" || r.kind === "addon",
+      ).length,
       bytes: data.some((r) => r.size === null)
         ? null
         : data.reduce((n, r) => n + r.size, 0),
@@ -141,7 +146,9 @@ export async function manageVault(
   const paths = locked.records
     .filter((r) => r.kind !== "retired")
     .sort(
-      (a, b) => Number(b.kind === "revision") - Number(a.kind === "revision"),
+      (a, b) =>
+        Number(b.kind === "revision" || b.kind === "addon") -
+        Number(a.kind === "revision" || a.kind === "addon"),
     )
     .map((r) => r.path);
   for (let start = 0; start < paths.length; start += batchSize) {

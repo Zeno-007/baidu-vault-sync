@@ -11,6 +11,8 @@ import {
 } from "./catalog";
 import { managedVaults, manageVault } from "./management";
 import { decryptPairing, generatePairing } from "./pairing";
+import { reconcileAddons } from "./addons";
+import { normalizeExcluded } from "./addon-files";
 
 const oauth = "https://openapi.baidu.com/oauth/2.0";
 const xpan = "https://pan.baidu.com/rest/2.0/xpan/file";
@@ -177,6 +179,10 @@ module.exports = class VaultSync extends Plugin {
     this.interval = [1500, 5000, 15000].includes(config.interval)
       ? config.interval
       : 1500;
+    this.syncAddons = config.syncAddons !== false;
+    this.excludedAddons = normalizeExcluded(config.excludedAddons);
+    this.lastAddonScan = 0;
+    this.addonRescan = false;
     this.dirty = new Map();
     this.retryCount = 0;
     this.retryAt = 0;
@@ -448,6 +454,8 @@ module.exports = class VaultSync extends Plugin {
         session: session?.token ? session : null,
         auto,
         interval: this.interval,
+        syncAddons: this.syncAddons,
+        excludedAddons: this.excludedAddons,
         localId: this.localId,
         approvedScope: this.approvedScope,
       }),
@@ -457,6 +465,8 @@ module.exports = class VaultSync extends Plugin {
     this.auto = false;
     this.cache = null;
     this.lastCheck = undefined;
+    this.lastAddonScan = 0;
+    this.addonRescan = false;
     this.retryCount = this.retryAt = 0;
     this.firstEdit = undefined;
     this.rescan = this.queued = false;
@@ -764,6 +774,10 @@ module.exports = class VaultSync extends Plugin {
     const directory = previous ? this.directory : new Map();
     const groups = previous?.groups || new Map();
     const changed = new Set();
+    const addonPrefix =
+      prefix && prefix.startsWith("obs1-") ? "bvs3-" + prefix.slice(5) : null;
+    const addonGroups = previous?.addonGroups || new Map();
+    const addonChanged = new Set();
     const pageSize = previous ? 32 : 500;
     let newest = previous?.newest || 0;
     let recent;
@@ -800,16 +814,20 @@ module.exports = class VaultSync extends Plugin {
         if (record && collect) collect(record, file);
         if (!prefix) continue;
         newest = Math.max(newest, Number(file.server_mtime) || 0);
-        if (!name.startsWith(prefix)) continue;
+        const isNote = name.startsWith(prefix);
+        const isAddon = !isNote && addonPrefix && name.startsWith(addonPrefix);
+        if (!isNote && !isAddon) continue;
         const match =
           /^([a-f0-9]{32})-([a-f0-9]{32})-([a-f0-9]{32})\.bin$/.exec(
-            name.slice(prefix.length),
+            name.slice((isNote ? prefix : addonPrefix).length),
           );
         if (!match || !/^\d+$/.test(file.fs_id)) continue;
         const [, key, parent, id] = match;
-        if (!groups.has(key)) groups.set(key, new Map());
-        if (!groups.get(key).has(id)) changed.add(key);
-        groups.get(key).set(id, { id, parent, fsId: file.fs_id });
+        const targetGroups = isNote ? groups : addonGroups;
+        const targetChanged = isNote ? changed : addonChanged;
+        if (!targetGroups.has(key)) targetGroups.set(key, new Map());
+        if (!targetGroups.get(key).has(id)) targetChanged.add(key);
+        targetGroups.get(key).set(id, { id, parent, fsId: file.fs_id });
       }
       if (files.length < pageSize) break;
       // Read through timestamp ties. If a burst filled the page, catch up in one full scan.
@@ -831,9 +849,11 @@ module.exports = class VaultSync extends Plugin {
     }
     return {
       groups,
+      changed,
+      addonGroups,
+      addonChanged,
       newest,
       recent,
-      changed,
       started: previous?.started ?? Date.now(),
       full: !previous,
     };
@@ -1100,15 +1120,44 @@ module.exports = class VaultSync extends Plugin {
         this.saveRemovals();
       }
     }
+    const scanLocalAddons = Boolean(
+      this.syncAddons &&
+        (full ||
+          this.addonRescan ||
+          (mode === "resume" && Date.now() - (this.lastAddonScan || 0) >= 5000)),
+    );
+    const addonResult = await reconcileAddons(this, {
+      token,
+      dir,
+      scope,
+      addonGroups: listing.addonGroups,
+      addonChanged: listing.addonChanged,
+      scanLocal: scanLocalAddons,
+      full,
+    });
+    if (scanLocalAddons) {
+      this.lastAddonScan = Date.now();
+      this.addonRescan = false;
+    }
     this.cache = {
       scope,
       groups,
+      addonGroups: listing.addonGroups,
       newest: listing.newest,
       recent: listing.recent,
       started: listing.started,
     };
-    this.hadActivity = Boolean(sent || received || conflicts || skipped);
-    const summary =
+    const addonActivity = Boolean(
+      addonResult.sent ||
+        addonResult.received ||
+        addonResult.removed ||
+        addonResult.conflicts ||
+        addonResult.skipped,
+    );
+    this.hadActivity = Boolean(
+      sent || received || conflicts || skipped || addonActivity,
+    );
+    let summary =
       "上传 " +
       sent +
       "，下载 " +
@@ -1117,7 +1166,31 @@ module.exports = class VaultSync extends Plugin {
       conflicts +
       "，跳过 " +
       skipped;
-    if (conflicts || (skipped && this.message !== summary)) new Notice(summary);
+    if (addonActivity) {
+      const parts = [];
+      if (addonResult.sent) parts.push("上传 " + addonResult.sent);
+      if (addonResult.received) parts.push("更新 " + addonResult.received);
+      if (addonResult.removed) parts.push("卸载 " + addonResult.removed);
+      if (addonResult.conflicts) parts.push("配置冲突 " + addonResult.conflicts);
+      if (addonResult.skipped) parts.push("跳过 " + addonResult.skipped);
+      summary += "；插件：" + parts.join("，");
+    }
+    if (addonResult.needRestart.length) {
+      summary += "（部分插件需重启生效）";
+      if (!this.closed) {
+        new Notice(
+          "插件 " +
+            addonResult.needRestart.join("、") +
+            " 已同步，请重启 Obsidian 以生效",
+        );
+      }
+    }
+    if (
+      conflicts ||
+      addonResult.conflicts ||
+      ((skipped || addonResult.skipped) && this.message !== summary)
+    )
+      new Notice(summary);
     return summary;
   }
   async start() {
