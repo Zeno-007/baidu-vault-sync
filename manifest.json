@@ -1,0 +1,9 @@
+{
+  "id": "baidu-vault-sync",
+  "name": "Baidu Vault Sync",
+  "version": "0.4.1",
+  "minAppVersion": "1.6.0",
+  "description": "Sync notes and attachments through your own Baidu Netdisk app with configurable polling, version history and conflict copies.",
+  "author": "Zeno-007",
+  "isDesktopOnly": false
+}

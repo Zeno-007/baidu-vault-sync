@@ -1,0 +1,16 @@
+{
+  "name": "baidu-vault-sync",
+  "private": true,
+  "version": "0.4.1",
+  "license": "MIT",
+  "scripts": {
+    "build": "node build.cjs",
+    "test": "npm run build && node test/sync.cjs"
+  },
+  "dependencies": {
+    "js-md5": "0.11.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

@@ -1,0 +1,9 @@
+node_modules/
+/main.js
+.obsidian/
+data.json
+.env*
+*.log
+*.zip
+*.pem
+.DS_Store
