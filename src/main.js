@@ -497,6 +497,43 @@ module.exports = class VaultSync extends Plugin {
     this.persist();
     return "已解除绑定，保留本地文件和云端版本";
   }
+  nonEmptyHistoryScopes() {
+    return Object.entries(this.history || {})
+      .filter(([, value]) => value && Object.keys(value).length > 0)
+      .map(([key]) => key);
+  }
+  hasLocalSyncHistory() {
+    return Boolean(this.approvedScope || this.nonEmptyHistoryScopes().length);
+  }
+  activeRemoteScopes() {
+    const scopes = new Set();
+    if (!this.profile?.key) return scopes;
+    for (const entry of this.directory.values()) {
+      if (entry.trashed || entry.retired) continue;
+      scopes.add(bindingScope({ id: entry.id, owner: this.profile.key }));
+      if (this.appKey && this.appName) {
+        scopes.add(
+          md5(
+            this.appKey + "//apps/" + this.appName + "/obs1-" + entry.id + "-",
+          ),
+        );
+      }
+    }
+    return scopes;
+  }
+  async clearSyncHistory() {
+    if (this.binding || this.legacyGroup) {
+      throw new Error("请先解除当前仓库绑定，再清除本地同步记录");
+    }
+    this.resetSync();
+    this.approvedScope = undefined;
+    this.history = {};
+    this.removals = {};
+    await this.saveData(this.history);
+    this.saveRemovals();
+    this.persist();
+    return "已清除本地同步记录，保留所有本地文件和云端版本";
+  }
   setToken(result) {
     this.verifiedToken = undefined;
     this.session = {
@@ -741,6 +778,13 @@ module.exports = class VaultSync extends Plugin {
     }
     const binding = { id, name, owner: this.profile.key };
     const scope = bindingScope(binding);
+    const activeScopes = !existing ? this.activeRemoteScopes() : null;
+    const historyScopes = !existing ? this.nonEmptyHistoryScopes() : [];
+    const localScopes = new Set(historyScopes);
+    if (!existing && this.approvedScope) localScopes.add(this.approvedScope);
+    const hasActiveOrigin =
+      !existing && [...localScopes].some((s) => activeScopes.has(s));
+    const hasMultipleHistories = !existing && historyScopes.length > 1;
     await this.approveBinding(binding, true, () => {
       if (!this.ready) throw new Error("仓库尚未加载完成，请稍后再试");
       if (this.binding || this.legacyGroup)
@@ -750,11 +794,34 @@ module.exports = class VaultSync extends Plugin {
         throw new Error(
           "本地已有笔记，请用空仓库连接。独立上传请选择「新建云端仓库」",
         );
-      if (!existing && (this.approvedScope || Object.keys(this.history).length))
+      if (!existing && hasActiveOrigin)
         throw new Error(
-          "本地有过同步记录，请将核对后的文件复制到新本地仓库再上传",
+          "原云端仓库仍在同步列表中且本地有过同步记录。请直接连接原编号；若确认要独立新建，请先点击「清除本地同步记录」",
+        );
+      if (!existing && hasMultipleHistories)
+        throw new Error(
+          "本地存在多条历史同步记录，请先核对文件未混杂，再点击「清除本地同步记录」后新建，或复制到新本地仓库上传",
         );
     });
+    // 若旧云端仓库已删除或移入回收站，在成功新建绑定后清理失效的旧历史记录
+    if (!existing && localScopes.size) {
+      let historyChanged = false;
+      let removalsChanged = false;
+      for (const oldScope of Object.keys(this.history || {})) {
+        if (oldScope !== scope && !activeScopes.has(oldScope)) {
+          delete this.history[oldScope];
+          historyChanged = true;
+        }
+      }
+      for (const oldScope of Object.keys(this.removals || {})) {
+        if (oldScope !== scope && !activeScopes.has(oldScope)) {
+          delete this.removals[oldScope];
+          removalsChanged = true;
+        }
+      }
+      if (historyChanged) await this.saveData(this.history);
+      if (removalsChanged) this.saveRemovals();
+    }
     // Reconcile publishes a missing marker only after the binding is durable.
     return this.sync();
   }

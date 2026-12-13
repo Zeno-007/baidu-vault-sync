@@ -1462,6 +1462,12 @@ async function testAddonSync() {
   for (const d of [deskA, deskB, mobile, customDirDesk, disabledAddonDesk]) {
     d.unlink();
   }
+  // 原云端仍在活跃时，解绑后直接新建云端仓库仍受保护拦截
+  assert(deskA.hasLocalSyncHistory());
+  await assert.rejects(
+    deskA.bindVault({ name: "活跃时误新建" }),
+    /同步记录/,
+  );
   const managerClient = await device(null);
   const managed = (await managerClient.getManagedVaults()).find(
     (v) => v.id === vaultId,
@@ -1481,7 +1487,33 @@ async function testAddonSync() {
   );
   assert(files.has("/apps/笔记/bvs2-retired-" + vaultId + ".json"));
 
+  // 14. 原云端已彻底删除后，原本地仓库可直接「新建云端仓库」重新上传并自动清理失效旧记录
+  const oldScope = md5("vault:" + deskA.profile.key + ":" + vaultId);
+  assert(deskA.history[oldScope]);
+  await deskA.bindVault({ name: "删除后重新上传" });
+  const freshId = deskA.binding.id;
+  assert.notEqual(freshId, vaultId);
+  assert(!deskA.history[oldScope]);
+  const freshPeer = await device(null, { withAddons: true });
+  await freshPeer.bindVault({ id: freshId });
+  assert.equal(freshPeer.data.get("欢迎.md").toString(), "笔记与插件同传");
+  assert(freshPeer.addonEnv.fsMap.has(".obsidian/plugins/dataview/main.js"));
+
+  // 15. 原云端仍活跃时，通过「清除本地同步记录」确认后也可重新独立上传
+  deskA.unlink();
+  await assert.rejects(
+    deskA.bindVault({ name: "仍活跃未清除" }),
+    /同步记录/,
+  );
+  await deskA.clearSyncHistory();
+  assert.equal(deskA.hasLocalSyncHistory(), false);
+  await deskA.bindVault({ name: "清除记录后独立上传" });
+  assert.notEqual(deskA.binding.id, freshId);
+  assert.equal(deskA.data.get("欢迎.md").toString(), "笔记与插件同传");
+  deskA.unlink();
+  freshPeer.unlink();
+
   console.log(
-    "PASS: third-party plugin sync (versions, settings, conflicts, desktop-only on mobile, custom configDir, exclusions, trash on uninstall, reinstall, reload fallback, cloud purge)",
+    "PASS: third-party plugin sync (versions, settings, conflicts, desktop-only on mobile, custom configDir, exclusions, trash on uninstall, reinstall, reload fallback, cloud purge, reupload after delete)",
   );
 }

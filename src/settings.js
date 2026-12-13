@@ -278,6 +278,7 @@ export class NetdiskSettingsTab extends PluginSettingTab {
       p.profile?.key,
       p.auto,
       p.syncAddons,
+      p.hasLocalSyncHistory(),
       p.loadedDirectory,
       Array.from(p.directory.values()),
     ]);
@@ -517,6 +518,22 @@ export class NetdiskSettingsTab extends PluginSettingTab {
         new Confirm(p, "解除绑定", "将暂停此仓库同步，保留两端文件。", () =>
           p.unlink(),
         ).open(),
+      );
+    } else if (p.hasLocalSyncHistory()) {
+      button(
+        new Setting(el)
+          .setName("重置本地历史账本")
+          .setDesc(
+            "如果原云端仓库仍存在，但你确认要将当前本地仓库作为全新云端仓库独立上传，可先清除本地同步记录。",
+          ),
+        "清除本地同步记录",
+        () =>
+          new Confirm(
+            p,
+            "清除本地同步记录",
+            "将清除当前仓库在本地保存的历史同步记录（不会删除任何本地笔记、插件或云端文件）。清除后可将本仓库作为全新独立云端仓库上传。请先确认本地文件未混入其他仓库的笔记。",
+            () => p.clearSyncHistory(),
+          ).open(),
       );
     }
     if (p.secret || p.session)
