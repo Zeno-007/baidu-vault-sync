@@ -29,7 +29,7 @@ async function keyFor(code, salt) {
   );
 }
 
-export async function generatePairing(plugin) {
+export async function generatePairing(plugin, options = {}) {
   const owner = (await plugin.ensureAccount()).key;
   const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
   const code = Array.from(
@@ -42,7 +42,7 @@ export async function generatePairing(plugin) {
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const expires = Date.now() + ttl;
-  // Never export OAuth sessions, local paths, the vault selection or deletion history.
+  // 按用户勾选决定是否附带当前百度登录凭证（免网页授权）与端到端加密口令，绝不导出本地路径或历史记录
   const content = {
     owner,
     expires,
@@ -50,6 +50,32 @@ export async function generatePairing(plugin) {
     appName: plugin.appName,
     secret: plugin.secret,
   };
+  let includedSession = false;
+  let includedPassphrase = false;
+  if (options.includeSession) {
+    await plugin.access();
+    if (plugin.session?.token) {
+      content.session = {
+        token: plugin.session.token,
+        refresh: plugin.session.refresh || "",
+        expires: Number(plugin.session.expires) || Date.now() + 3600 * 1000,
+      };
+      includedSession = true;
+    }
+  }
+  if (options.includePassphrase) {
+    const pass =
+      typeof options.passphrase === "string"
+        ? options.passphrase.trim()
+        : plugin.getSavedPassphrase?.(plugin.binding?.id) || "";
+    if (pass) {
+      content.passphrase = pass;
+      if (plugin.binding?.id && /^[0-9a-f]{32}$/.test(plugin.binding.id)) {
+        content.vaultId = plugin.binding.id;
+      }
+      includedPassphrase = true;
+    }
+  }
   const encrypted = await crypto.subtle.encrypt(
     { name: "AES-GCM", iv, additionalData: aad },
     await keyFor(code, salt),
@@ -62,11 +88,15 @@ export async function generatePairing(plugin) {
     base64url(new Uint8Array(encrypted)),
   ].join(".");
   const link = prefix + payload;
+  const qrOptions =
+    link.length > 450 ? { scale: 4, ecc: "low" } : { scale: 5, ecc: "medium" };
   return {
     link,
     code,
     expires,
-    image: encodeQR(link, "data-url", { scale: 5, ecc: "medium" }),
+    includedSession,
+    includedPassphrase,
+    image: encodeQR(link, "data-url", qrOptions),
   };
 }
 
@@ -74,7 +104,7 @@ export async function decryptPairing(value, code) {
   const text = value.trim();
   const payload = text.startsWith(prefix) ? text.slice(prefix.length) : text;
   if (
-    !/^v1\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]{32,1600}$/.test(
+    !/^v1\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]{32,3600}$/.test(
       payload,
     )
   )
@@ -110,11 +140,47 @@ export async function decryptPairing(value, code) {
     )
   )
     throw new Error("配对数据无效");
+  if (
+    data.passphrase !== undefined &&
+    (typeof data.passphrase !== "string" ||
+      data.passphrase.trim().length < 6 ||
+      data.passphrase.trim().length > 256)
+  )
+    throw new Error("配对数据中的加密口令无效");
+  if (data.vaultId !== undefined && !/^[0-9a-f]{32}$/.test(data.vaultId))
+    throw new Error("配对数据中的仓库编号无效");
+  let session;
+  if (data.session !== undefined) {
+    if (
+      !data.session ||
+      typeof data.session !== "object" ||
+      typeof data.session.token !== "string" ||
+      !data.session.token ||
+      data.session.token.length > 1024 ||
+      /\s/.test(data.session.token) ||
+      (data.session.refresh !== undefined &&
+        (typeof data.session.refresh !== "string" ||
+          data.session.refresh.length > 1024 ||
+          /\s/.test(data.session.refresh))) ||
+      !Number.isSafeInteger(data.session.expires) ||
+      data.session.expires <= Date.now()
+    ) {
+      throw new Error("配对数据中的百度登录凭证无效或已过期，请重新生成");
+    }
+    session = {
+      token: data.session.token,
+      refresh: data.session.refresh || undefined,
+      expires: data.session.expires,
+    };
+  }
   return {
     appKey: data.appKey,
     appName: data.appName,
     secret: data.secret,
     expectedOwner: data.owner,
+    session,
+    passphrase: data.passphrase ? data.passphrase.trim() : undefined,
+    vaultId: data.vaultId,
   };
 }
 

@@ -321,7 +321,7 @@ export function packAddon({ kind, pluginId, parent = root, deleted = false, meta
   return bytes;
 }
 
-export function unpackAddon(bytes, entry, key, selfId) {
+export function unpackAddon(bytes, entry, key, selfId, options = {}) {
   if (bytes.length < 35 || bytes[32] !== 10) {
     throw new Error("云端插件版本校验失败");
   }
@@ -337,15 +337,19 @@ export function unpackAddon(bytes, entry, key, selfId) {
   } catch {
     throw new Error("云端插件版本校验失败");
   }
+  const expectedKey = options.expectedKey;
+  const keyMatches = expectedKey
+    ? expectedKey === key
+    : addonKeyHash(meta?.kind, meta?.pluginId) === key;
   if (
     parent !== entry.parent ||
-    md5(bytes) !== entry.id ||
+    (!options.skipIdCheck && md5(bytes) !== entry.id) ||
     !meta ||
     meta.v !== 1 ||
     !["pkg", "data", "state"].includes(meta.kind) ||
     !validPluginId(meta.pluginId) ||
     meta.pluginId === selfId ||
-    addonKeyHash(meta.kind, meta.pluginId) !== key
+    (!options.deferKeyCheck && !keyMatches)
   ) {
     throw new Error("云端插件版本校验失败");
   }

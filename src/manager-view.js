@@ -17,6 +17,7 @@ function label(item) {
 function details(item) {
   return [
     item.retired ? "删除未完成" : item.connection,
+    item.encrypted ? "端到端加密" : "",
     item.id === legacyId("我的笔记") ? "旧版默认组" : "",
     item.id.slice(0, 8),
     item.versions + " 个版本",

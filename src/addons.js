@@ -2,6 +2,7 @@ import { Platform } from "obsidian";
 import { md5 } from "js-md5";
 import {
   addonKeyHash,
+  addonLogicalKey,
   normalizeExcluded,
   packAddon,
   readCommunityPlugins,
@@ -46,10 +47,10 @@ function getAddonStore(plugin, scope, create = false) {
   return state.__addons__ || {};
 }
 
-async function saveAddonEntry(plugin, scope, key, entry) {
+function saveAddonEntry(plugin, scope, key, entry) {
   const store = getAddonStore(plugin, scope, true);
   store[key] = entry;
-  await plugin.saveData(plugin.history);
+  plugin.markHistoryDirty?.();
 }
 
 async function disableRunningAddon(plugin, id) {
@@ -79,9 +80,10 @@ async function applyAddonRuntime(plugin, changes, isMobile, selfId, excludedSet)
   const currentCommunity = new Set(await readCommunityPlugins(vault));
   let communityDirty = false;
   const needRestart = [];
-  const needManifestReload = [...changes.values()].some((c) => c.pkgChanged || c.removed);
+  const needManifestReload = [...changes.values()].some(
+    (c) => c.pkgChanged || c.removed,
+  );
 
-  // 先在目标 community-plugins.json 集合上计算最终期望启停状态，始终保护本插件和排除插件
   for (const [id, change] of changes) {
     if (id === selfId || excludedSet.has(id)) continue;
     if (change.disableFailed) needRestart.push(id);
@@ -106,7 +108,12 @@ async function applyAddonRuntime(plugin, changes, isMobile, selfId, excludedSet)
       await writeCommunityPlugins(vault, [...currentCommunity]);
     }
     for (const [id, change] of changes) {
-      if (change.pkgChanged || change.dataChanged || change.stateChanged || change.removed) {
+      if (
+        change.pkgChanged ||
+        change.dataChanged ||
+        change.stateChanged ||
+        change.removed
+      ) {
         if (!(isMobile && change.isDesktopOnly && !change.removed)) {
           needRestart.push(id);
         }
@@ -115,7 +122,6 @@ async function applyAddonRuntime(plugin, changes, isMobile, selfId, excludedSet)
     return { needRestart: [...new Set(needRestart)] };
   }
 
-  // 1. 兜底禁用尚未停用的待卸载插件
   for (const [id, change] of changes) {
     if (!change.removed || id === selfId || excludedSet.has(id)) continue;
     if (!(await disableRunningAddon(plugin, id))) {
@@ -123,16 +129,14 @@ async function applyAddonRuntime(plugin, changes, isMobile, selfId, excludedSet)
     }
   }
 
-  // 2. 如果有新插件安装或更新/卸载，刷新 Obsidian 插件清单
   if (needManifestReload && typeof manager.loadManifests === "function") {
     try {
       await manager.loadManifests();
     } catch {
-      // 清单刷新失败时继续逐个尝试，并在无法加载时标记需重启
+      // 清单刷新失败时交由后续加载结果判定是否需重启
     }
   }
 
-  // 3. 应用启用、禁用及热重载
   for (const [id, change] of changes) {
     if (change.removed || id === selfId || excludedSet.has(id)) continue;
     if (isMobile && change.isDesktopOnly) continue;
@@ -141,7 +145,9 @@ async function applyAddonRuntime(plugin, changes, isMobile, selfId, excludedSet)
       manager.enabledPlugins?.has?.(id) || manager.plugins?.[id],
     );
     const shouldBeEnabled =
-      change.desiredEnabled !== undefined ? change.desiredEnabled : currentlyEnabled;
+      change.desiredEnabled !== undefined
+        ? change.desiredEnabled
+        : currentlyEnabled;
 
     try {
       if (!shouldBeEnabled) {
@@ -184,7 +190,6 @@ async function applyAddonRuntime(plugin, changes, isMobile, selfId, excludedSet)
     }
   }
 
-  // 确保磁盘上的 community-plugins.json 与期望集合一致且保留本插件与排除插件
   if (communityDirty) {
     const existingList = await readCommunityPlugins(vault);
     const latest = new Set(existingList);
@@ -192,7 +197,10 @@ async function applyAddonRuntime(plugin, changes, isMobile, selfId, excludedSet)
       if (id === selfId || excludedSet.has(id)) continue;
       if (change.removed || change.desiredEnabled === false) {
         latest.delete(id);
-      } else if (change.desiredEnabled === true && !(isMobile && change.isDesktopOnly)) {
+      } else if (
+        change.desiredEnabled === true &&
+        !(isMobile && change.isDesktopOnly)
+      ) {
         latest.add(id);
       }
     }
@@ -209,9 +217,50 @@ async function applyAddonRuntime(plugin, changes, isMobile, selfId, excludedSet)
   return { needRestart: [...new Set(needRestart)] };
 }
 
+async function decodeRemoteAddon(
+  bytes,
+  versionEntry,
+  key,
+  selfId,
+  cryptoCtx,
+  encrypted,
+) {
+  if (!encrypted) {
+    return unpackAddon(bytes, versionEntry, key, selfId);
+  }
+  const plain = await cryptoCtx.open({
+    kind: "addon",
+    key,
+    parent: versionEntry.parent,
+    expectedId: versionEntry.id,
+    bytes,
+  });
+  const parsed = unpackAddon(plain, versionEntry, key, selfId, {
+    skipIdCheck: true,
+    deferKeyCheck: true,
+  });
+  const expected = await cryptoCtx.keyFor(
+    addonLogicalKey(parsed.kind, parsed.pluginId),
+  );
+  if (expected !== key) {
+    throw new Error("云端加密插件键名校验失败");
+  }
+  return parsed;
+}
+
 export async function reconcileAddons(
   plugin,
-  { token, dir, scope, addonGroups, addonChanged, scanLocal, full },
+  {
+    token,
+    dir,
+    scope,
+    addonGroups,
+    addonChanged,
+    legacyAddonGroups = null,
+    cryptoCtx = null,
+    scanLocal,
+    full,
+  },
 ) {
   const emptyResult = {
     sent: 0,
@@ -222,13 +271,24 @@ export async function reconcileAddons(
     needRestart: [],
   };
   if (!plugin.syncAddons || !plugin.app.vault.adapter) return emptyResult;
-  if (!scanLocal && !addonChanged.size) return emptyResult;
+  const hasLegacyToMigrate = Boolean(
+    cryptoCtx && full && legacyAddonGroups && legacyAddonGroups.size,
+  );
+  if (!scanLocal && !addonChanged.size && !hasLegacyToMigrate) {
+    return emptyResult;
+  }
 
   const vault = plugin.app.vault;
   const selfId = plugin.manifest?.id || "baidu-vault-sync";
   const excludedSet = new Set(normalizeExcluded(plugin.excludedAddons));
   const isMobile = Boolean(plugin.isMobile ?? Platform?.isMobile);
-  const addonPrefix = "bvs3-" + plugin.binding.id + "-";
+  const encrypted = Boolean(cryptoCtx);
+  const addonPrefix = (encrypted ? "bve3-" : "bvs3-") + plugin.binding.id + "-";
+
+  const keyFor = async (kind, pluginId) =>
+    encrypted
+      ? cryptoCtx.keyFor(addonLogicalKey(kind, pluginId))
+      : addonKeyHash(kind, pluginId);
 
   let sent = 0;
   let received = 0;
@@ -247,7 +307,6 @@ export async function reconcileAddons(
       };
   skipped += localScan.skipped;
 
-  // 汇总本次需要处理的云端 key -> 关联到对应的 pluginId
   const remoteKeysToInspect = new Set();
   if (full || scanLocal) {
     for (const key of addonGroups.keys()) remoteKeysToInspect.add(key);
@@ -255,8 +314,8 @@ export async function reconcileAddons(
     for (const key of addonChanged) remoteKeysToInspect.add(key);
   }
 
-  // 通过历史账本与本地扫描建立 key -> { kind, pluginId } 映射；未知云端新 key 下载主版本识别
   const decodedCache = new Map();
+  const downloadedBytes = new Map();
   const pluginIds = new Set();
 
   for (const id of localScan.addons.keys()) pluginIds.add(id);
@@ -265,27 +324,30 @@ export async function reconcileAddons(
       record?.pluginId &&
       validPluginId(record.pluginId) &&
       record.pluginId !== selfId &&
-      !excludedSet.has(record.pluginId)
+      !excludedSet.has(record.pluginId) &&
+      scanLocal
     ) {
-      if (scanLocal) pluginIds.add(record.pluginId);
+      pluginIds.add(record.pluginId);
     }
   }
 
-  const fetchAddonVersion = async (v, key) => {
-    const cacheKey = key + ":" + v.id;
-    if (decodedCache.has(cacheKey)) return decodedCache.get(cacheKey);
-    const bytes = await plugin.download(v.fsId, token);
-    const parsed = unpackAddon(bytes, v, key, selfId);
-    decodedCache.set(cacheKey, parsed);
-    return parsed;
-  };
-
+  // 批量预拉取云端插件版本（一次 filemetas 批量查最多 100 个 fsId）
+  const prefetchList = [];
+  const unknownEntries = [];
   for (const key of remoteKeysToInspect) {
-    if (plugin.closed) throw new Error("同步已停止");
     const known = store[key];
-    if (known?.pluginId) {
+    if (known?.pluginId && (!encrypted || known.encrypted)) {
       if (known.pluginId !== selfId && !excludedSet.has(known.pluginId)) {
         pluginIds.add(known.pluginId);
+      }
+      const versions = addonGroups.get(key);
+      if (versions?.size) {
+        const heads = orderHeads(versions);
+        for (const h of heads) {
+          if (h.fsId && h.id !== known.id && !(known.seen || []).includes(h.id)) {
+            prefetchList.push(h.fsId);
+          }
+        }
       }
       continue;
     }
@@ -293,8 +355,54 @@ export async function reconcileAddons(
     if (!versions?.size) continue;
     const heads = orderHeads(versions);
     if (!heads.length) continue;
+    unknownEntries.push({ key, head: heads[0] });
+    for (const h of heads) {
+      if (h.fsId) prefetchList.push(h.fsId);
+    }
+  }
+
+  const legacyEntries = [];
+  if (hasLegacyToMigrate) {
+    for (const [legacyKey, versions] of legacyAddonGroups) {
+      if (!versions?.size) continue;
+      const heads = orderHeads(versions);
+      if (!heads.length) continue;
+      if (heads[0].fsId) {
+        legacyEntries.push({ legacyKey, head: heads[0] });
+        prefetchList.push(heads[0].fsId);
+      }
+    }
+  }
+
+  if (prefetchList.length) {
+    const fetched = await plugin.batchDownload(prefetchList, token);
+    for (const [fsId, bytes] of fetched) downloadedBytes.set(fsId, bytes);
+  }
+
+  const fetchAddonVersion = async (v, key, isEncrypted = encrypted) => {
+    const cacheKey = (isEncrypted ? "e:" : "p:") + key + ":" + v.id;
+    if (decodedCache.has(cacheKey)) return decodedCache.get(cacheKey);
+    let bytes = downloadedBytes.get(v.fsId);
+    if (!bytes) {
+      bytes = await plugin.download(v.fsId, token);
+      downloadedBytes.set(v.fsId, bytes);
+    }
+    const parsed = await decodeRemoteAddon(
+      bytes,
+      v,
+      key,
+      selfId,
+      cryptoCtx,
+      isEncrypted,
+    );
+    decodedCache.set(cacheKey, parsed);
+    return parsed;
+  };
+
+  for (const item of unknownEntries) {
+    if (plugin.closed) throw new Error("同步已停止");
     try {
-      const winner = await fetchAddonVersion(heads[0], key);
+      const winner = await fetchAddonVersion(item.head, item.key, encrypted);
       if (
         validPluginId(winner.pluginId) &&
         winner.pluginId !== selfId &&
@@ -306,24 +414,6 @@ export async function reconcileAddons(
       skipped++;
     }
   }
-
-  const uploadAddon = async (key, versions, bytes) => {
-    const id = md5(bytes);
-    const parent = bytes.length >= 32 ? new TextDecoder().decode(bytes.slice(0, 32)) : root;
-    if (!versions.has(id)) {
-      await plugin.upload(
-        dir + "/" + addonPrefix + key + "-" + parent + "-" + id + ".bin",
-        bytes,
-        token,
-      );
-      versions.set(id, { id, parent });
-      addonGroups.set(key, versions);
-      const entry = plugin.directory.get(plugin.binding.id);
-      if (entry) entry.updated = Math.floor(Date.now() / 1000);
-      sent++;
-    }
-    return id;
-  };
 
   const changes = new Map();
   const markChange = (id, patch) => {
@@ -338,11 +428,105 @@ export async function reconcileAddons(
     changes.set(id, { ...prev, ...patch });
   };
 
-  for (const pluginId of [...pluginIds].sort()) {
+  // 明文仓库升级加密过渡期：兼容读取尚未迁移到密文链的旧明文插件
+  if (legacyEntries.length) {
+    const legacyByPlugin = new Map();
+    for (const { legacyKey, head } of legacyEntries) {
+      try {
+        const parsed = await fetchAddonVersion(head, legacyKey, false);
+        if (
+          !validPluginId(parsed.pluginId) ||
+          parsed.pluginId === selfId ||
+          excludedSet.has(parsed.pluginId)
+        )
+          continue;
+        if (!legacyByPlugin.has(parsed.pluginId)) {
+          legacyByPlugin.set(parsed.pluginId, {});
+        }
+        legacyByPlugin.get(parsed.pluginId)[parsed.kind] = parsed;
+      } catch {
+        // 忽略损坏旧包
+      }
+    }
+    for (const [pid, bundle] of legacyByPlugin) {
+      if (!bundle.pkg || bundle.pkg.deleted) continue;
+      const encPkgKey = await keyFor("pkg", pid);
+      if (addonGroups.has(encPkgKey)) continue;
+      if (localScan.presentDirs.has(pid) || localScan.addons.has(pid)) continue;
+      await writeAddonPackage(vault, pid, bundle.pkg.files);
+      if (bundle.data && !bundle.data.deleted) {
+        await writeAddonData(vault, pid, bundle.data.data);
+      }
+      const inspected = await readLocalAddon(vault, pid);
+      if (inspected?.exists && !inspected.invalid && !inspected.oversized) {
+        localScan.presentDirs.add(pid);
+        localScan.addons.set(pid, inspected);
+        pluginIds.add(pid);
+        const wantEnabled = Boolean(
+          bundle.state && !bundle.state.deleted && bundle.state.enabled,
+        );
+        if (wantEnabled && !(isMobile && inspected.isDesktopOnly)) {
+          localScan.enabledSet.add(pid);
+        }
+        markChange(pid, {
+          pkgChanged: true,
+          dataChanged: Boolean(bundle.data && !bundle.data.deleted),
+          stateChanged: wantEnabled && !(isMobile && inspected.isDesktopOnly),
+          desiredEnabled: wantEnabled,
+          isDesktopOnly: inspected.isDesktopOnly,
+        });
+        received++;
+      }
+    }
+  }
+
+  // ---------- 阶段一：规划全部待上传插件任务并并发上传（每条成功后再提交账本） ----------
+  const sortedIds = [...pluginIds].sort();
+  const contexts = [];
+  const uploadTasks = [];
+
+  const queueUpload = async ({
+    key,
+    versions,
+    plainBytes,
+    compressHint = "",
+    buildCommitEntry,
+  }) => {
+    const parent =
+      plainBytes.length >= 32
+        ? new TextDecoder().decode(plainBytes.slice(0, 32))
+        : root;
+    const wireBytes = encrypted
+      ? await cryptoCtx.seal({
+          kind: "addon",
+          key,
+          parent,
+          plaintext: plainBytes,
+          compressHint,
+        })
+      : plainBytes;
+    const id = md5(wireBytes);
+    const entry = buildCommitEntry(id);
+    if (versions.has(id)) {
+      saveAddonEntry(plugin, scope, key, entry);
+      return id;
+    }
+    uploadTasks.push({
+      key,
+      versions,
+      parent,
+      id,
+      path: dir + "/" + addonPrefix + key + "-" + parent + "-" + id + ".bin",
+      bytes: wireBytes,
+      entry,
+    });
+    return id;
+  };
+
+  for (const pluginId of sortedIds) {
     if (plugin.closed) throw new Error("同步已停止");
     if (pluginId === selfId || excludedSet.has(pluginId)) continue;
 
-    // 增量模式下若云端推来了该插件变更，按需读取当前单个本地插件目录
     let local = localScan.addons.get(pluginId) || null;
     let dirPresent = localScan.presentDirs.has(pluginId);
     if (!scanLocal) {
@@ -360,30 +544,39 @@ export async function reconcileAddons(
       }
     }
     const hadLocalBefore = Boolean(local);
+    const pkgKey = await keyFor("pkg", pluginId);
+    const dataKey = await keyFor("data", pluginId);
+    const stateKey = await keyFor("state", pluginId);
 
-    const pkgKey = addonKeyHash("pkg", pluginId);
-    const dataKey = addonKeyHash("data", pluginId);
-    const stateKey = addonKeyHash("state", pluginId);
-
-    const pkgBase = getAddonStore(plugin, scope, false)[pkgKey];
+    const currentStore = getAddonStore(plugin, scope, false);
+    const pkgBase = currentStore[pkgKey];
     const pkgVersions = addonGroups.get(pkgKey) || new Map();
-
-    // 如果历史账本记录的版本在云端不存在，谨慎跳过防止覆盖
     if (pkgBase && !pkgVersions.has(pkgBase.id)) {
       skipped++;
       continue;
     }
 
-    // ---------- 1. 同步插件代码包（pkg） ----------
     const localUninstalled =
       scanLocal && !dirPresent && Boolean(pkgBase?.hash);
-    let activePkgDeleted = false;
-    let activeIsDesktopOnly = Boolean(local?.isDesktopOnly);
     let selfInitiatedUninstall = false;
 
-    if ((local && local.pkgHash !== pkgBase?.hash) || localUninstalled) {
+    let skipInitialPkgUpload = false;
+    if (encrypted && !pkgBase && local && pkgVersions.size) {
+      const existingHeads = orderHeads(pkgVersions);
+      if (existingHeads.length) {
+        const remoteWinner = await fetchAddonVersion(existingHeads[0], pkgKey, true);
+        if (!remoteWinner.deleted && remoteWinner.hash === local.pkgHash) {
+          skipInitialPkgUpload = true;
+        }
+      }
+    }
+
+    if (
+      !skipInitialPkgUpload &&
+      ((local && local.pkgHash !== pkgBase?.hash) || localUninstalled)
+    ) {
       const parent = pkgBase?.id || root;
-      const bytes = localUninstalled
+      const plainBytes = localUninstalled
         ? packAddon({ kind: "pkg", pluginId, parent, deleted: true })
         : packAddon({
             kind: "pkg",
@@ -392,39 +585,235 @@ export async function reconcileAddons(
             meta: local.pkgMeta,
             payload: local.pkgPayload,
           });
-      const newId = await uploadAddon(pkgKey, pkgVersions, bytes);
       if (localUninstalled) selfInitiatedUninstall = true;
-      await saveAddonEntry(plugin, scope, pkgKey, {
-        kind: "pkg",
-        pluginId,
-        id: newId,
-        hash: localUninstalled ? null : local.pkgHash,
-        version: localUninstalled ? "" : local.version,
-        isDesktopOnly: localUninstalled ? false : local.isDesktopOnly,
-        seen: pkgBase?.seen || [],
+      await queueUpload({
+        key: pkgKey,
+        versions: pkgVersions,
+        plainBytes,
+        compressHint: localUninstalled ? "" : "addon.js",
+        buildCommitEntry: (id) => ({
+          kind: "pkg",
+          pluginId,
+          id,
+          hash: localUninstalled ? null : local.pkgHash,
+          version: localUninstalled ? "" : local.version,
+          isDesktopOnly: localUninstalled ? false : local.isDesktopOnly,
+          encrypted,
+          seen: pkgBase?.seen || [],
+        }),
       });
     }
 
+    // 规划 data.json 上传
+    const dataBase = currentStore[dataKey];
+    const dataVersions = addonGroups.get(dataKey) || new Map();
+    if (selfInitiatedUninstall) {
+      if (dataBase?.hash && dataVersions.has(dataBase.id)) {
+        const plainBytes = packAddon({
+          kind: "data",
+          pluginId,
+          parent: dataBase.id,
+          deleted: true,
+        });
+        await queueUpload({
+          key: dataKey,
+          versions: dataVersions,
+          plainBytes,
+          buildCommitEntry: (id) => ({
+            kind: "data",
+            pluginId,
+            id,
+            hash: null,
+            encrypted,
+            seen: dataBase.seen || [],
+          }),
+        });
+      }
+    } else if (!dataBase || dataVersions.has(dataBase.id)) {
+      const localData = local?.dataBytes || null;
+      const localDataHash = local?.dataHash || null;
+      const dataDeletedLocally =
+        scanLocal && hadLocalBefore && dirPresent && !localData && Boolean(dataBase?.hash);
+
+      let skipInitialDataUpload = false;
+      if (encrypted && !dataBase && hadLocalBefore && localData && dataVersions.size) {
+        const existingHeads = orderHeads(dataVersions);
+        if (existingHeads.length) {
+          const remoteWinner = await fetchAddonVersion(existingHeads[0], dataKey, true);
+          if (!remoteWinner.deleted && remoteWinner.hash === localDataHash) {
+            skipInitialDataUpload = true;
+          }
+        }
+      }
+
+      if (
+        !skipInitialDataUpload &&
+        hadLocalBefore &&
+        ((localData && localDataHash !== dataBase?.hash) || dataDeletedLocally)
+      ) {
+        const parent = dataBase?.id || root;
+        const plainBytes = dataDeletedLocally
+          ? packAddon({ kind: "data", pluginId, parent, deleted: true })
+          : packAddon({
+              kind: "data",
+              pluginId,
+              parent,
+              payload: localData,
+            });
+        await queueUpload({
+          key: dataKey,
+          versions: dataVersions,
+          plainBytes,
+          compressHint: dataDeletedLocally ? "" : "data.json",
+          buildCommitEntry: (id) => ({
+            kind: "data",
+            pluginId,
+            id,
+            hash: dataDeletedLocally ? null : localDataHash,
+            encrypted,
+            seen: dataBase?.seen || [],
+          }),
+        });
+      }
+    }
+
+    // 规划启停状态上传
+    const stateBase = currentStore[stateKey];
+    const stateVersions = addonGroups.get(stateKey) || new Map();
+    if (selfInitiatedUninstall) {
+      if (stateBase?.hash && stateVersions.has(stateBase.id)) {
+        const plainBytes = packAddon({
+          kind: "state",
+          pluginId,
+          parent: stateBase.id,
+          deleted: true,
+        });
+        await queueUpload({
+          key: stateKey,
+          versions: stateVersions,
+          plainBytes,
+          buildCommitEntry: (id) => ({
+            kind: "state",
+            pluginId,
+            id,
+            hash: null,
+            enabled: false,
+            encrypted,
+            seen: stateBase.seen || [],
+          }),
+        });
+      }
+    } else if (!stateBase || stateVersions.has(stateBase.id)) {
+      const desktopOnlyOnMobile = isMobile && Boolean(local?.isDesktopOnly);
+      const localEnabled = localScan.enabledSet.has(pluginId);
+      const localStateHash = stateHash(localEnabled);
+
+      let skipInitialStateUpload = false;
+      if (
+        encrypted &&
+        !stateBase &&
+        !desktopOnlyOnMobile &&
+        hadLocalBefore &&
+        stateVersions.size
+      ) {
+        const existingHeads = orderHeads(stateVersions);
+        if (existingHeads.length) {
+          const remoteWinner = await fetchAddonVersion(existingHeads[0], stateKey, true);
+          if (!remoteWinner.deleted && remoteWinner.hash === localStateHash) {
+            skipInitialStateUpload = true;
+          }
+        }
+      }
+
+      if (
+        !skipInitialStateUpload &&
+        !desktopOnlyOnMobile &&
+        hadLocalBefore &&
+        dirPresent &&
+        localStateHash !== stateBase?.hash
+      ) {
+        const parent = stateBase?.id || root;
+        const plainBytes = packAddon({
+          kind: "state",
+          pluginId,
+          parent,
+          meta: { enabled: localEnabled },
+        });
+        await queueUpload({
+          key: stateKey,
+          versions: stateVersions,
+          plainBytes,
+          buildCommitEntry: (id) => ({
+            kind: "state",
+            pluginId,
+            id,
+            hash: localStateHash,
+            enabled: localEnabled,
+            encrypted,
+            seen: stateBase?.seen || [],
+          }),
+        });
+      }
+    }
+
+    contexts.push({
+      pluginId,
+      local,
+      dirPresent,
+      pkgKey,
+      dataKey,
+      stateKey,
+    });
+  }
+
+  // 并发上传：严格在单条 upload 成功后才更新版本图和本地账本
+  if (uploadTasks.length) {
+    await plugin.uploadPool.map(
+      uploadTasks,
+      async (task) => {
+        await plugin.upload(task.path, task.bytes, token);
+        task.versions.set(task.id, { id: task.id, parent: task.parent });
+        addonGroups.set(task.key, task.versions);
+        saveAddonEntry(plugin, scope, task.key, task.entry);
+        const entry = plugin.directory.get(plugin.binding.id);
+        if (entry) entry.updated = Math.floor(Date.now() / 1000);
+        sent++;
+      },
+      () => plugin.closed,
+    );
+  }
+
+  // ---------- 阶段二：应用云端主版本裁决、落盘写入与冲突备份 ----------
+  for (const ctx of contexts) {
+    if (plugin.closed) throw new Error("同步已停止");
+    const { pluginId, pkgKey, dataKey, stateKey } = ctx;
+    let { local, dirPresent } = ctx;
+
+    const pkgVersions = addonGroups.get(pkgKey) || new Map();
     const pkgHeads = orderHeads(pkgVersions);
+    let activePkgDeleted = false;
+    let activeIsDesktopOnly = Boolean(local?.isDesktopOnly);
+
     if (pkgHeads.length) {
       const currentPkg = getAddonStore(plugin, scope, false)[pkgKey];
       const pkgWinner = pkgHeads[0];
       const seenPkg = new Set(currentPkg?.seen || []);
       let incomingPkg;
       if (pkgWinner.id === currentPkg?.id && (local || currentPkg.hash === null)) {
-        incomingPkg = currentPkg.hash === null
-          ? { kind: "pkg", pluginId, deleted: true }
-          : {
-              kind: "pkg",
-              pluginId,
-              deleted: false,
-              version: local.version,
-              isDesktopOnly: local.isDesktopOnly,
-              files: local.pkgFiles,
-              hash: local.pkgHash,
-            };
+        incomingPkg =
+          currentPkg.hash === null
+            ? { kind: "pkg", pluginId, deleted: true }
+            : {
+                kind: "pkg",
+                pluginId,
+                deleted: false,
+                version: local.version,
+                isDesktopOnly: local.isDesktopOnly,
+                files: local.pkgFiles,
+                hash: local.pkgHash,
+              };
       } else {
-        incomingPkg = await fetchAddonVersion(pkgWinner, pkgKey);
+        incomingPkg = await fetchAddonVersion(pkgWinner, pkgKey, encrypted);
       }
       for (const other of pkgHeads.slice(1)) {
         seenPkg.add(other.id);
@@ -433,7 +822,6 @@ export async function reconcileAddons(
       if (incomingPkg.deleted) {
         activePkgDeleted = true;
         if (dirPresent) {
-          // 卸载前先停用运行中的插件，避免 onunload 回写文件或产生文件占用
           const disabled = await disableRunningAddon(plugin, pluginId);
           await trashAddonDir(vault, pluginId);
           dirPresent = false;
@@ -465,80 +853,41 @@ export async function reconcileAddons(
         currentPkg.hash !== nextPkgHash ||
         seenPkg.size !== (currentPkg.seen?.length || 0)
       ) {
-        await saveAddonEntry(plugin, scope, pkgKey, {
+        saveAddonEntry(plugin, scope, pkgKey, {
           kind: "pkg",
           pluginId,
           id: pkgWinner.id,
           hash: nextPkgHash,
           version: incomingPkg.deleted ? "" : incomingPkg.version,
           isDesktopOnly: incomingPkg.deleted ? false : activeIsDesktopOnly,
+          encrypted,
           seen: [...seenPkg],
         });
       }
     }
 
-    // ---------- 2. 同步插件设置（data.json） ----------
+    // 应用 data.json 裁决
     const dataBase = getAddonStore(plugin, scope, false)[dataKey];
     const dataVersions = addonGroups.get(dataKey) || new Map();
-
     if (activePkgDeleted) {
-      // 若是本端卸载，补发 data 删除墓碑使云端状态干净一致
-      if (selfInitiatedUninstall && dataBase?.hash && dataVersions.has(dataBase.id)) {
-        const bytes = packAddon({
-          kind: "data",
-          pluginId,
-          parent: dataBase.id,
-          deleted: true,
-        });
-        const newId = await uploadAddon(dataKey, dataVersions, bytes);
-        await saveAddonEntry(plugin, scope, dataKey, {
-          kind: "data",
-          pluginId,
-          id: newId,
-          hash: null,
-          seen: dataBase.seen || [],
-        });
-      } else if (dataVersions.size) {
+      if (dataVersions.size) {
         const dataHeads = orderHeads(dataVersions);
         if (dataHeads.length) {
-          await saveAddonEntry(plugin, scope, dataKey, {
+          saveAddonEntry(plugin, scope, dataKey, {
             kind: "data",
             pluginId,
             id: dataHeads[0].id,
             hash: null,
+            encrypted,
             seen: dataHeads.slice(1).map((h) => h.id),
           });
         }
       }
-    } else if (!dataBase || dataVersions.has(dataBase.id)) {
+    } else if (dataBase && !dataVersions.has(dataBase.id)) {
+      skipped++;
+    } else if (dataVersions.size) {
       const localData = local?.dataBytes || null;
       const localDataHash = local?.dataHash || null;
-      const dataDeletedLocally =
-        scanLocal && hadLocalBefore && dirPresent && !localData && Boolean(dataBase?.hash);
-
-      if (
-        hadLocalBefore &&
-        ((localData && localDataHash !== dataBase?.hash) || dataDeletedLocally)
-      ) {
-        const parent = dataBase?.id || root;
-        const bytes = dataDeletedLocally
-          ? packAddon({ kind: "data", pluginId, parent, deleted: true })
-          : packAddon({
-              kind: "data",
-              pluginId,
-              parent,
-              payload: localData,
-            });
-        const newId = await uploadAddon(dataKey, dataVersions, bytes);
-        await saveAddonEntry(plugin, scope, dataKey, {
-          kind: "data",
-          pluginId,
-          id: newId,
-          hash: dataDeletedLocally ? null : localDataHash,
-          seen: dataBase?.seen || [],
-        });
-      }
-
       const dataHeads = orderHeads(dataVersions);
       if (dataHeads.length) {
         const currentData = getAddonStore(plugin, scope, false)[dataKey];
@@ -548,9 +897,15 @@ export async function reconcileAddons(
           if (v.id === currentData?.id && (localData || currentData.hash === null)) {
             return currentData.hash === null
               ? { kind: "data", pluginId, deleted: true }
-              : { kind: "data", pluginId, deleted: false, data: localData, hash: localDataHash };
+              : {
+                  kind: "data",
+                  pluginId,
+                  deleted: false,
+                  data: localData,
+                  hash: localDataHash,
+                };
           }
-          return fetchAddonVersion(v, dataKey);
+          return fetchAddonVersion(v, dataKey, encrypted);
         };
         const incomingData = await fetchDataVersion(dataWinner);
 
@@ -588,90 +943,51 @@ export async function reconcileAddons(
           currentData.hash !== nextDataHash ||
           seenData.size !== (currentData.seen?.length || 0)
         ) {
-          await saveAddonEntry(plugin, scope, dataKey, {
+          saveAddonEntry(plugin, scope, dataKey, {
             kind: "data",
             pluginId,
             id: dataWinner.id,
             hash: nextDataHash,
+            encrypted,
             seen: [...seenData],
           });
         }
       }
-    } else {
-      skipped++;
     }
 
-    // ---------- 3. 同步插件启用状态（state） ----------
+    // 应用启停状态裁决
     const stateBase = getAddonStore(plugin, scope, false)[stateKey];
     const stateVersions = addonGroups.get(stateKey) || new Map();
-
     if (activePkgDeleted) {
-      if (selfInitiatedUninstall && stateBase?.hash && stateVersions.has(stateBase.id)) {
-        const bytes = packAddon({
-          kind: "state",
-          pluginId,
-          parent: stateBase.id,
-          deleted: true,
-        });
-        const newId = await uploadAddon(stateKey, stateVersions, bytes);
-        await saveAddonEntry(plugin, scope, stateKey, {
-          kind: "state",
-          pluginId,
-          id: newId,
-          hash: null,
-          enabled: false,
-          seen: stateBase.seen || [],
-        });
-      } else if (stateVersions.size) {
+      if (stateVersions.size) {
         const stateHeads = orderHeads(stateVersions);
         if (stateHeads.length) {
-          await saveAddonEntry(plugin, scope, stateKey, {
+          saveAddonEntry(plugin, scope, stateKey, {
             kind: "state",
             pluginId,
             id: stateHeads[0].id,
             hash: null,
             enabled: false,
+            encrypted,
             seen: stateHeads.slice(1).map((h) => h.id),
           });
         }
       }
-    } else if (!stateBase || stateVersions.has(stateBase.id)) {
-      // 移动端遇到桌面端专属插件时，绝不上传本地的“未启用”状态，也不启用该插件
+    } else if (stateBase && !stateVersions.has(stateBase.id)) {
+      skipped++;
+    } else if (stateVersions.size) {
       const desktopOnlyOnMobile = isMobile && activeIsDesktopOnly;
       const localEnabled = localScan.enabledSet.has(pluginId);
-      const localStateHash = stateHash(localEnabled);
-
-      if (
-        !desktopOnlyOnMobile &&
-        hadLocalBefore &&
-        dirPresent &&
-        localStateHash !== stateBase?.hash
-      ) {
-        const parent = stateBase?.id || root;
-        const bytes = packAddon({
-          kind: "state",
-          pluginId,
-          parent,
-          meta: { enabled: localEnabled },
-        });
-        const newId = await uploadAddon(stateKey, stateVersions, bytes);
-        await saveAddonEntry(plugin, scope, stateKey, {
-          kind: "state",
-          pluginId,
-          id: newId,
-          hash: localStateHash,
-          enabled: localEnabled,
-          seen: stateBase?.seen || [],
-        });
-      }
-
       const stateHeads = orderHeads(stateVersions);
       if (stateHeads.length) {
         const currentState = getAddonStore(plugin, scope, false)[stateKey];
         const stateWinner = stateHeads[0];
         const seenState = new Set(currentState?.seen || []);
         let incomingState;
-        if (stateWinner.id === currentState?.id && currentState?.hash !== undefined) {
+        if (
+          stateWinner.id === currentState?.id &&
+          currentState?.hash !== undefined
+        ) {
           incomingState =
             currentState.hash === null
               ? { kind: "state", pluginId, deleted: true }
@@ -683,13 +999,15 @@ export async function reconcileAddons(
                   hash: currentState.hash,
                 };
         } else {
-          incomingState = await fetchAddonVersion(stateWinner, stateKey);
+          incomingState = await fetchAddonVersion(stateWinner, stateKey, encrypted);
         }
         for (const other of stateHeads.slice(1)) {
           seenState.add(other.id);
         }
 
-        const nextEnabled = incomingState.deleted ? false : Boolean(incomingState.enabled);
+        const nextEnabled = incomingState.deleted
+          ? false
+          : Boolean(incomingState.enabled);
         const nextStateHash = incomingState.deleted ? null : incomingState.hash;
 
         if (!desktopOnlyOnMobile && nextEnabled !== localEnabled) {
@@ -712,18 +1030,17 @@ export async function reconcileAddons(
           currentState.hash !== nextStateHash ||
           seenState.size !== (currentState.seen?.length || 0)
         ) {
-          await saveAddonEntry(plugin, scope, stateKey, {
+          saveAddonEntry(plugin, scope, stateKey, {
             kind: "state",
             pluginId,
             id: stateWinner.id,
             hash: nextStateHash,
             enabled: nextEnabled,
+            encrypted,
             seen: [...seenState],
           });
         }
       }
-    } else {
-      skipped++;
     }
   }
 

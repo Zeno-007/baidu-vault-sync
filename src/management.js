@@ -4,6 +4,11 @@ import { controlName } from "./catalog";
 const changed = "仓库内容或状态已变化，请刷新后重新核对";
 const bound = "请先在已绑定的本地仓库解除绑定，再管理此云端仓库";
 const batchSize = 50;
+const isVersionKind = (kind) =>
+  kind === "revision" ||
+  kind === "addon" ||
+  kind === "encRevision" ||
+  kind === "encAddon";
 
 // Only the full, freshly authenticated directory is authoritative for deletion.
 // Never take a path from the UI, a prefix match or the incremental sync cache.
@@ -37,8 +42,8 @@ async function inventory(plugin, verifyAccount = false) {
     const data = records.filter(
       (record) =>
         record.kind === "marker" ||
-        record.kind === "revision" ||
-        record.kind === "addon",
+        record.kind === "enc" ||
+        isVersionKind(record.kind),
     );
     const entry = plugin.directory.get(id);
     // A retired ID survives deletion as a tiny, nameless sync stop marker.
@@ -47,9 +52,7 @@ async function inventory(plugin, verifyAccount = false) {
       ...entry,
       owner: account.key,
       connection: plugin.localConnection(id),
-      versions: data.filter(
-        (r) => r.kind === "revision" || r.kind === "addon",
-      ).length,
+      versions: data.filter((r) => isVersionKind(r.kind)).length,
       bytes: data.some((r) => r.size === null)
         ? null
         : data.reduce((n, r) => n + r.size, 0),
@@ -146,9 +149,7 @@ export async function manageVault(
   const paths = locked.records
     .filter((r) => r.kind !== "retired")
     .sort(
-      (a, b) =>
-        Number(b.kind === "revision" || b.kind === "addon") -
-        Number(a.kind === "revision" || a.kind === "addon"),
+      (a, b) => Number(isVersionKind(b.kind)) - Number(isVersionKind(a.kind)),
     )
     .map((r) => r.path);
   for (let start = 0; start < paths.length; start += batchSize) {

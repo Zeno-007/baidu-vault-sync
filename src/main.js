@@ -3,6 +3,7 @@ import { md5 } from "js-md5";
 import { NetdiskSettingsTab, ReceivePairing } from "./settings";
 import {
   addToCatalog,
+  encControlName,
   identity,
   legacyId,
   markerFile,
@@ -12,7 +13,14 @@ import {
 import { managedVaults, manageVault } from "./management";
 import { decryptPairing, generatePairing } from "./pairing";
 import { reconcileAddons } from "./addons";
-import { normalizeExcluded } from "./addon-files";
+import { normalizeExcluded, toArrayBuffer } from "./addon-files";
+import {
+  createEncMeta,
+  normalizePassphrase,
+  unlockEncMeta,
+  validatePassphrase,
+} from "./crypto";
+import { AdaptivePool, chunkArray } from "./transfer";
 
 const oauth = "https://openapi.baidu.com/oauth/2.0";
 const xpan = "https://pan.baidu.com/rest/2.0/xpan/file";
@@ -124,7 +132,7 @@ function editorHasPendingText(workspace, file, bytes) {
 function packet(path, parent, bytes) {
   return join(encode(parent + "\n" + path + "\n"), bytes);
 }
-function unpack(bytes, entry, key) {
+function unpack(bytes, entry, key, options = {}) {
   const end = bytes.indexOf(10, 33);
   const decode = (data) =>
     new TextDecoder("utf-8", { fatal: true }).decode(data);
@@ -135,13 +143,28 @@ function unpack(bytes, entry, key) {
     end < 34 ||
     bytes[32] !== 10 ||
     decode(bytes.slice(0, 32)) !== entry.parent ||
-    md5(bytes) !== entry.id ||
-    md5(path) !== key ||
+    (!options.skipIdCheck && md5(bytes) !== entry.id) ||
+    (!options.deferKeyCheck && md5(path) !== key) ||
     !allowed(path)
   ) {
     throw new Error("云端版本校验失败");
   }
   return { path, deleted, data: bytes.slice(end + 1) };
+}
+function orderNoteHeads(versions) {
+  const parents = new Set([...versions.values()].map((v) => v.parent));
+  const heads = [...versions.values()].filter((v) => !parents.has(v.id));
+  for (const head of heads) {
+    let node = head;
+    head.depth = 1;
+    while (node.parent !== root) {
+      node = versions.get(node.parent);
+      if (!node || ++head.depth > versions.size)
+        throw new Error("版本链不完整，请稍后重试");
+    }
+  }
+  heads.sort((a, b) => b.depth - a.depth || (a.id < b.id ? -1 : 1));
+  return heads;
 }
 function bindingScope(binding) {
   return md5("vault:" + binding.owner + ":" + binding.id);
@@ -181,6 +204,25 @@ module.exports = class VaultSync extends Plugin {
       : 1500;
     this.syncAddons = config.syncAddons !== false;
     this.excludedAddons = normalizeExcluded(config.excludedAddons);
+    this.passphrases =
+      config.passphrases && typeof config.passphrases === "object"
+        ? { ...config.passphrases }
+        : {};
+    this.defaultPassphrase =
+      typeof config.defaultPassphrase === "string"
+        ? config.defaultPassphrase
+        : "";
+    this.encMetaCache = new Map();
+    this.cryptoCache = new Map();
+    this.uploadHostCache = null;
+    this.locateHostPromise = null;
+    this.uploadPool = new AdaptivePool({ max: 4, min: 1 });
+    this.downloadPool = new AdaptivePool({ max: 6, min: 1 });
+    this.chunkPool = new AdaptivePool({ max: 4, min: 1 });
+    this.uploadingPaths = new Map();
+    this.historyDirty = false;
+    this.historyDirtyCount = 0;
+    this.lastHistorySave = 0;
     this.lastAddonScan = 0;
     this.addonRescan = false;
     this.dirty = new Map();
@@ -208,7 +250,7 @@ module.exports = class VaultSync extends Plugin {
         new Notice("请先切换到需要配对的未授权仓库");
         return;
       }
-      if (typeof data === "string" && data.length < 1800)
+      if (typeof data === "string" && data.length < 3800)
         new ReceivePairing(this, data).open();
     });
     this.tab = new NetdiskSettingsTab(this.app, this);
@@ -269,17 +311,18 @@ module.exports = class VaultSync extends Plugin {
           };
         }
       }
-      // A newly created file may be moved or removed before its first upload commits.
-      const uploading = this.uploading;
-      if (
-        uploading &&
-        (uploading === path || uploading.startsWith(path + "/"))
-      ) {
-        pending[md5(uploading)] = {
-          destination: destination
-            ? destination + uploading.slice(path.length)
-            : null,
-        };
+      // 首次上传进行中文件若被移动或删除，登记到待删列表避免遗漏
+      for (const [uploadingPath, uploadingKey] of this.uploadingPaths) {
+        if (
+          uploadingPath === path ||
+          uploadingPath.startsWith(path + "/")
+        ) {
+          pending[uploadingKey] = {
+            destination: destination
+              ? destination + uploadingPath.slice(path.length)
+              : null,
+          };
+        }
       }
       this.saveRemovals();
     };
@@ -456,6 +499,8 @@ module.exports = class VaultSync extends Plugin {
         interval: this.interval,
         syncAddons: this.syncAddons,
         excludedAddons: this.excludedAddons,
+        passphrases: this.passphrases,
+        defaultPassphrase: this.defaultPassphrase,
         localId: this.localId,
         approvedScope: this.approvedScope,
       }),
@@ -474,15 +519,263 @@ module.exports = class VaultSync extends Plugin {
     window.clearTimeout(this.timer);
     window.clearTimeout(this.pollTimer);
   }
+  sharedAuthKey() {
+    return this.storageKey + ":shared-auth";
+  }
+  getSharedAuth() {
+    try {
+      const raw = this.deviceStorage?.getItem?.(this.sharedAuthKey());
+      if (!raw) return null;
+      const data = JSON.parse(raw);
+      if (
+        !data ||
+        typeof data !== "object" ||
+        !data.appName ||
+        !data.appKey ||
+        !data.secret ||
+        !data.session?.token ||
+        !/^[0-9a-f]{32}$/.test(data.owner || "")
+      ) {
+        return null;
+      }
+      if (this.binding && this.binding.owner !== data.owner) return null;
+      if (this.expectedOwner && this.expectedOwner !== data.owner) return null;
+      return data;
+    } catch {
+      return null;
+    }
+  }
+  saveSharedAuth(user) {
+    if (
+      !this.deviceStorage?.setItem ||
+      !this.session?.token ||
+      !this.appName ||
+      !this.appKey ||
+      !this.secret
+    )
+      return;
+    const owner = user?.key || this.profile?.key || this.expectedOwner;
+    if (!owner || !/^[0-9a-f]{32}$/.test(owner)) return;
+    try {
+      this.deviceStorage.setItem(
+        this.sharedAuthKey(),
+        JSON.stringify({
+          appName: this.appName,
+          appKey: this.appKey,
+          secret: this.secret,
+          owner,
+          label: user?.label || this.profile?.label || "百度账号",
+          session: {
+            token: this.session.token,
+            refresh: this.session.refresh || undefined,
+            expires: this.session.expires,
+          },
+          updatedAt: Date.now(),
+        }),
+      );
+    } catch {
+      // 忽略本地共享存储配额异常，不影响当前仓库正常工作
+    }
+  }
+  clearSharedAuth() {
+    try {
+      const existing = this.deviceStorage?.getItem?.(this.sharedAuthKey());
+      if (!existing) return;
+      const data = JSON.parse(existing);
+      const currentOwner =
+        this.profile?.key || this.expectedOwner || this.binding?.owner;
+      if (!currentOwner || !data?.owner || data.owner === currentOwner) {
+        this.deviceStorage.removeItem(this.sharedAuthKey());
+      }
+    } catch {
+      this.deviceStorage?.removeItem?.(this.sharedAuthKey());
+    }
+  }
+  async reuseDeviceAuth() {
+    if (this.session?.token) throw new Error("当前仓库已授权");
+    const shared = this.getSharedAuth();
+    if (!shared) throw new Error("本机未找到可复用的百度授权");
+    this.resetSync();
+    this.appName = shared.appName;
+    this.appKey = shared.appKey;
+    this.secret = shared.secret;
+    this.expectedOwner = shared.owner;
+    this.session = {
+      token: shared.session.token,
+      refresh: shared.session.refresh,
+      expires: shared.session.expires,
+    };
+    this.persist();
+    const summary = await this.refreshDirectory();
+    return "已复用本机百度授权，" + summary;
+  }
   forgetAccount() {
+    const ownerToClear =
+      this.profile?.key || this.expectedOwner || this.binding?.owner;
     this.resetSync();
     this.profile = this.verifiedToken = this.session = undefined;
     this.directory = new Map();
     this.loadedDirectory = false;
     this.secret = "";
     this.expectedOwner = undefined;
+    this.passphrases = {};
+    this.defaultPassphrase = "";
+    this.encMetaCache.clear();
+    this.cryptoCache.clear();
+    this.uploadHostCache = null;
+    if (ownerToClear) {
+      try {
+        const raw = this.deviceStorage?.getItem?.(this.sharedAuthKey());
+        if (raw && JSON.parse(raw)?.owner === ownerToClear) {
+          this.deviceStorage.removeItem(this.sharedAuthKey());
+        }
+      } catch {
+        this.deviceStorage?.removeItem?.(this.sharedAuthKey());
+      }
+    }
     this.persist();
-    return "已清除本仓库的百度授权";
+    return "已清除本仓库及本机共享的百度授权";
+  }
+  getSavedPassphrase(vaultId) {
+    if (vaultId && this.passphrases?.[vaultId]) return this.passphrases[vaultId];
+    return this.defaultPassphrase || "";
+  }
+  setSavedPassphrase(vaultId, passphrase) {
+    const clean = normalizePassphrase(passphrase);
+    if (!clean) return;
+    if (!this.passphrases || typeof this.passphrases !== "object") {
+      this.passphrases = {};
+    }
+    if (vaultId && /^[0-9a-f]{32}$/.test(vaultId)) {
+      this.passphrases[vaultId] = clean;
+      this.cryptoCache.delete(vaultId);
+    }
+    this.defaultPassphrase = clean;
+    this.persist();
+  }
+  markHistoryDirty() {
+    this.historyDirty = true;
+    this.historyDirtyCount++;
+  }
+  async flushHistory(force = false) {
+    if (!this.historyDirty) return;
+    const now = Date.now();
+    if (!force && this.historyDirtyCount < 20 && now - this.lastHistorySave < 1000) {
+      return;
+    }
+    this.historyDirty = false;
+    this.historyDirtyCount = 0;
+    this.lastHistorySave = now;
+    await this.saveData(this.history);
+  }
+  async downloadEncMeta(vaultId, fsId, token) {
+    const cached = this.encMetaCache.get(vaultId);
+    if (cached && cached.fsId === String(fsId)) return cached.bytes;
+    const bytes = await this.download(fsId, token);
+    this.encMetaCache.set(vaultId, { fsId: String(fsId), bytes });
+    return bytes;
+  }
+  async ensureVaultCrypto(vaultId, entry, token, explicitPassphrase, required = false) {
+    if (!entry?.encrypted && !required) return null;
+    let targetEntry = entry;
+    if (!targetEntry?.encFsId) {
+      if (required && explicitPassphrase === undefined && this.cryptoCache.has(vaultId)) {
+        return this.cryptoCache.get(vaultId);
+      }
+      await this.list("/apps/" + this.appName, null, token);
+      targetEntry = this.directory.get(vaultId);
+      if (!targetEntry?.encFsId) {
+        if (required && explicitPassphrase === undefined && this.cryptoCache.has(vaultId)) {
+          return this.cryptoCache.get(vaultId);
+        }
+        if (this.binding?.id === vaultId && this.auto) {
+          this.resetSync();
+          this.persist();
+        }
+        throw new Error(
+          "此仓库已开启端到端加密，但云端缺少加密配置标记，已暂停同步以防明文泄露",
+        );
+      }
+    }
+    const metaBytes = await this.downloadEncMeta(
+      vaultId,
+      targetEntry.encFsId,
+      token,
+    );
+    const passphrase = normalizePassphrase(
+      explicitPassphrase !== undefined
+        ? explicitPassphrase
+        : this.getSavedPassphrase(vaultId),
+    );
+    const cached = this.cryptoCache.get(vaultId);
+    if (
+      cached &&
+      passphrase &&
+      cached.passphraseHash === md5(cached.meta.salt + ":" + passphrase)
+    ) {
+      return cached;
+    }
+    try {
+      const ctx = await unlockEncMeta(vaultId, metaBytes, passphrase);
+      this.cryptoCache.set(vaultId, ctx);
+      return ctx;
+    } catch (error) {
+      if (this.binding?.id === vaultId && this.auto) {
+        this.resetSync();
+        this.persist();
+      }
+      throw error;
+    }
+  }
+  async unlockCurrentVault(passphrase) {
+    if (!this.binding) throw new Error("当前尚未绑定云端仓库");
+    const clean = validatePassphrase(passphrase);
+    await this.refreshDirectory();
+    const entry = this.directory.get(this.binding.id);
+    if (!entry?.encrypted) throw new Error("当前云端仓库未开启端到端加密");
+    await this.ensureVaultCrypto(
+      this.binding.id,
+      entry,
+      this.session.token,
+      clean,
+    );
+    this.setSavedPassphrase(this.binding.id, clean);
+    return this.sync("full");
+  }
+  async enableEncryption(rawPassphrase) {
+    if (this.needsReview) {
+      throw new Error("请先核对原绑定后再开启端到端加密");
+    }
+    if (!this.binding) throw new Error("请先绑定云端仓库");
+    const clean = validatePassphrase(rawPassphrase);
+    await this.refreshDirectory();
+    const id = this.binding.id;
+    const entry = this.directory.get(id);
+    if (entry?.trashed) {
+      throw new Error("云端仓库已移入回收站或已删除，无法开启加密");
+    }
+    if (entry?.encrypted) {
+      await this.ensureVaultCrypto(id, entry, this.session.token, clean, true);
+      this.binding.encrypted = true;
+      this.setSavedPassphrase(id, clean);
+      return this.sync("full");
+    }
+    const { bytes, crypto: cryptoCtx } = await createEncMeta(id, clean);
+    const encPath = "/apps/" + this.appName + "/" + encControlName(id);
+    await this.upload(encPath, bytes, this.session.token);
+    addToCatalog(this.directory, { server_filename: encControlName(id) });
+    this.binding.encrypted = true;
+    this.cryptoCache.set(id, cryptoCtx);
+    this.setSavedPassphrase(id, clean);
+    // 刷新以记录云端 encFsId 并立即以密文全量同步
+    await this.refreshDirectory();
+    const refreshed = this.directory.get(id);
+    if (refreshed?.encFsId) {
+      this.encMetaCache.set(id, { fsId: refreshed.encFsId, bytes });
+    }
+    this.cache = null;
+    this.addonRescan = true;
+    return this.sync("full");
   }
   unlink() {
     const scope = this.scope();
@@ -542,19 +835,56 @@ module.exports = class VaultSync extends Plugin {
       expires: Date.now() + Number(result.expires_in || 2592000) * 1000,
     };
     this.persist();
+    if (this.profile?.key) this.saveSharedAuth(this.profile);
   }
   async access() {
     if (!this.session?.token) throw new Error("请先授权");
     if (Date.now() + 300000 >= this.session.expires) {
-      const { result } = await json(
-        "续期",
-        endpoint(oauth + "/token", {
-          grant_type: "refresh_token",
-          refresh_token: this.session.refresh,
-          client_id: this.appKey,
-          client_secret: this.secret,
-        }),
-      );
+      // 优先检查同设备其他仓库是否刚刚续期出更新的有效令牌，避免多仓库互相挤掉 refresh_token
+      const shared = this.getSharedAuth();
+      const myOwner = this.profile?.key || this.expectedOwner || this.binding?.owner;
+      if (
+        shared &&
+        myOwner &&
+        shared.owner === myOwner &&
+        shared.appKey === this.appKey &&
+        shared.appName === this.appName &&
+        shared.session.token !== this.session.token &&
+        shared.session.expires > Date.now() + 300000
+      ) {
+        this.verifiedToken = undefined;
+        this.session = {
+          token: shared.session.token,
+          refresh: shared.session.refresh || this.session.refresh,
+          expires: shared.session.expires,
+        };
+        this.persist();
+        return this.session.token;
+      }
+      if (!this.session.refresh) {
+        throw new Error(
+          "共享的百度授权已过期，请在已授权设备重新生成快速授权码导入，或点击「重新授权」",
+        );
+      }
+      let result;
+      try {
+        ({ result } = await json(
+          "续期",
+          endpoint(oauth + "/token", {
+            grant_type: "refresh_token",
+            refresh_token: this.session.refresh,
+            client_id: this.appKey,
+            client_secret: this.secret,
+          }),
+        ));
+      } catch (error) {
+        if (/invalid_grant|110|111/i.test(error.message)) {
+          throw new Error(
+            "百度授权已过期（可能是其他设备已续期），请重新扫码快速授权或点击「重新授权」",
+          );
+        }
+        throw error;
+      }
       if (!result.access_token) throw new Error("请重新授权");
       this.setToken(result);
     }
@@ -633,6 +963,7 @@ module.exports = class VaultSync extends Plugin {
     this.verifiedToken = token;
     this.expectedOwner = user.key;
     this.persist();
+    this.saveSharedAuth(user);
     return user;
   }
   async refreshDirectory() {
@@ -760,10 +1091,11 @@ module.exports = class VaultSync extends Plugin {
     });
     return "已确认绑定，仍暂停同步。请核对后选择立即同步或开启自动同步";
   }
-  async bindVault({ id, name, group }) {
+  async bindVault({ id, name, group, encrypt = false, passphrase = "" }) {
     if (this.binding || this.legacyGroup) throw new Error("请先解除原仓库绑定");
     await this.refreshDirectory();
     const existing = Boolean(id);
+    let cleanPass = "";
     if (existing) {
       const item = this.directory.get(id);
       if (!item) throw new Error("找不到该云端仓库，请刷新后重试");
@@ -771,12 +1103,26 @@ module.exports = class VaultSync extends Plugin {
         throw new Error("该云端仓库已移入回收站或已删除，无法绑定");
       if (!item.name && legacyId(group) !== id)
         throw new Error("原同步组名称与仓库编号不符");
+      if (item.encrypted) {
+        cleanPass = normalizePassphrase(
+          passphrase || this.getSavedPassphrase(id),
+        );
+        await this.ensureVaultCrypto(id, item, this.session.token, cleanPass);
+      }
       name = item.name || vaultName(group);
     } else {
       name = vaultName(name);
+      if (encrypt) cleanPass = validatePassphrase(passphrase);
       id = newVaultId();
     }
-    const binding = { id, name, owner: this.profile.key };
+    const binding = {
+      id,
+      name,
+      owner: this.profile.key,
+      ...(Boolean(existing ? this.directory.get(id)?.encrypted : encrypt)
+        ? { encrypted: true }
+        : {}),
+    };
     const scope = bindingScope(binding);
     const activeScopes = !existing ? this.activeRemoteScopes() : null;
     const historyScopes = !existing ? this.nonEmptyHistoryScopes() : [];
@@ -803,6 +1149,19 @@ module.exports = class VaultSync extends Plugin {
           "本地存在多条历史同步记录，请先核对文件未混杂，再点击「清除本地同步记录」后新建，或复制到新本地仓库上传",
         );
     });
+    if (cleanPass) {
+      this.setSavedPassphrase(id, cleanPass);
+    }
+    if (!existing && encrypt) {
+      const { bytes, crypto: cryptoCtx } = await createEncMeta(id, cleanPass);
+      await this.upload(
+        "/apps/" + this.appName + "/" + encControlName(id),
+        bytes,
+        this.session.token,
+      );
+      addToCatalog(this.directory, { server_filename: encControlName(id) });
+      this.cryptoCache.set(id, cryptoCtx);
+    }
     // 若旧云端仓库已删除或移入回收站，在成功新建绑定后清理失效的旧历史记录
     if (!existing && localScopes.size) {
       let historyChanged = false;
@@ -822,18 +1181,40 @@ module.exports = class VaultSync extends Plugin {
       if (historyChanged) await this.saveData(this.history);
       if (removalsChanged) this.saveRemovals();
     }
-    // Reconcile publishes a missing marker only after the binding is durable.
+    // 绑定持久化后由 sync 发布缺失的仓库名称标记并执行同步
     return this.sync();
   }
-  async makePairing() {
-    return generatePairing(this);
+  async makePairing(options = {}) {
+    return generatePairing(this, options);
   }
   async importPairing(link, code) {
-    if (this.session?.token || this.binding || this.legacyGroup)
+    if (this.session?.token)
       throw new Error("请在未绑定、未授权的仓库中配对");
     const config = await decryptPairing(link, code);
+    if (!config.session?.token && (this.binding || this.legacyGroup)) {
+      throw new Error("请在未绑定、未授权的仓库中配对");
+    }
+    if (this.binding && this.binding.owner !== config.expectedOwner) {
+      throw new Error("快速授权的百度账号或应用与当前绑定不符");
+    }
     this.resetSync();
-    Object.assign(this, config);
+    this.appKey = config.appKey;
+    this.appName = config.appName;
+    this.secret = config.secret;
+    this.expectedOwner = config.expectedOwner;
+    if (config.passphrase) {
+      this.setSavedPassphrase(config.vaultId, config.passphrase);
+    }
+    if (config.session?.token) {
+      this.session = {
+        token: config.session.token,
+        refresh: config.session.refresh,
+        expires: config.session.expires,
+      };
+      this.persist();
+      const summary = await this.refreshDirectory();
+      return "已完成百度快速授权，" + summary;
+    }
     this.persist();
     return this.start();
   }
@@ -841,10 +1222,16 @@ module.exports = class VaultSync extends Plugin {
     const directory = previous ? this.directory : new Map();
     const groups = previous?.groups || new Map();
     const changed = new Set();
-    const addonPrefix =
-      prefix && prefix.startsWith("obs1-") ? "bvs3-" + prefix.slice(5) : null;
+    const vaultId = prefix && prefix.startsWith("obs1-") ? prefix.slice(5) : null;
+    const addonPrefix = vaultId ? "bvs3-" + vaultId : null;
+    const encPrefix = vaultId ? "bve1-" + vaultId : null;
+    const encAddonPrefix = vaultId ? "bve3-" + vaultId : null;
     const addonGroups = previous?.addonGroups || new Map();
     const addonChanged = new Set();
+    const encGroups = previous?.encGroups || new Map();
+    const encChanged = new Set();
+    const encAddonGroups = previous?.encAddonGroups || new Map();
+    const encAddonChanged = new Set();
     const pageSize = previous ? 32 : 500;
     let newest = previous?.newest || 0;
     let recent;
@@ -881,23 +1268,39 @@ module.exports = class VaultSync extends Plugin {
         if (record && collect) collect(record, file);
         if (!prefix) continue;
         newest = Math.max(newest, Number(file.server_mtime) || 0);
-        const isNote = name.startsWith(prefix);
-        const isAddon = !isNote && addonPrefix && name.startsWith(addonPrefix);
-        if (!isNote && !isAddon) continue;
+        let targetGroups = null;
+        let targetChanged = null;
+        let matchedPrefix = null;
+        if (name.startsWith(prefix)) {
+          targetGroups = groups;
+          targetChanged = changed;
+          matchedPrefix = prefix;
+        } else if (addonPrefix && name.startsWith(addonPrefix)) {
+          targetGroups = addonGroups;
+          targetChanged = addonChanged;
+          matchedPrefix = addonPrefix;
+        } else if (encPrefix && name.startsWith(encPrefix)) {
+          targetGroups = encGroups;
+          targetChanged = encChanged;
+          matchedPrefix = encPrefix;
+        } else if (encAddonPrefix && name.startsWith(encAddonPrefix)) {
+          targetGroups = encAddonGroups;
+          targetChanged = encAddonChanged;
+          matchedPrefix = encAddonPrefix;
+        }
+        if (!matchedPrefix) continue;
         const match =
           /^([a-f0-9]{32})-([a-f0-9]{32})-([a-f0-9]{32})\.bin$/.exec(
-            name.slice((isNote ? prefix : addonPrefix).length),
+            name.slice(matchedPrefix.length),
           );
         if (!match || !/^\d+$/.test(file.fs_id)) continue;
         const [, key, parent, id] = match;
-        const targetGroups = isNote ? groups : addonGroups;
-        const targetChanged = isNote ? changed : addonChanged;
         if (!targetGroups.has(key)) targetGroups.set(key, new Map());
         if (!targetGroups.get(key).has(id)) targetChanged.add(key);
         targetGroups.get(key).set(id, { id, parent, fsId: file.fs_id });
       }
       if (files.length < pageSize) break;
-      // Read through timestamp ties. If a burst filled the page, catch up in one full scan.
+      // 读完相同时间戳的边界；若突发超出单页，直接回退一次全量扫描补齐
       if (previous) {
         const oldest = Number(files[files.length - 1].server_mtime);
         if (
@@ -919,6 +1322,10 @@ module.exports = class VaultSync extends Plugin {
       changed,
       addonGroups,
       addonChanged,
+      encGroups,
+      encChanged,
+      encAddonGroups,
+      encAddonChanged,
       newest,
       recent,
       started: previous?.started ?? Date.now(),
@@ -935,7 +1342,7 @@ module.exports = class VaultSync extends Plugin {
       if (!vault.getAbstractFileByPath(dir)) await vault.createFolder(dir);
     }
     if (this.closed) throw new Error("同步已停止");
-    await vault.createBinary(path, bytes.buffer);
+    await vault.createBinary(path, toArrayBuffer(bytes));
   }
   async sync(mode = "full", edits = new Map()) {
     try {
@@ -943,7 +1350,26 @@ module.exports = class VaultSync extends Plugin {
     } catch (error) {
       this.cache = null;
       throw error;
+    } finally {
+      await this.flushHistory(true).catch(() => {});
     }
+  }
+  async decodeNoteVersion(bytes, entry, key, cryptoCtx) {
+    if (!cryptoCtx) return unpack(bytes, entry, key);
+    const plain = await cryptoCtx.open({
+      kind: "note",
+      key,
+      parent: entry.parent,
+      expectedId: entry.id,
+      bytes,
+    });
+    const parsed = unpack(plain, entry, key, {
+      skipIdCheck: true,
+      deferKeyCheck: true,
+    });
+    const expected = await cryptoCtx.keyFor("note:" + parsed.path);
+    if (expected !== key) throw new Error("云端加密版本路径校验失败");
+    return parsed;
   }
   async reconcile(mode, edits) {
     if (this.needsReview)
@@ -968,8 +1394,33 @@ module.exports = class VaultSync extends Plugin {
     const state = (this.history[scope] ||= {});
     const cached =
       mode !== "full" && this.cache?.scope === scope ? this.cache : null;
-    // Check the latest control markers even for an edit with a warm cache.
-    const listing = await this.list(dir, prefix, token, cached);
+
+    // 增量编辑时把读取本地待上传文件与云端控制标记检查并行执行，压低端到端延迟
+    const preloadedReads = new Map();
+    const listPromise = this.list(dir, prefix, token, cached);
+    const preloadPromise =
+      mode === "edit" && cached && edits.size > 0 && edits.size <= 8
+        ? Promise.all(
+            [...edits.values()].map(async (editPath) => {
+              const file = vault.getAbstractFileByPath(editPath);
+              if (!file?.stat || file.children || !allowed(file.path)) return;
+              if (file.stat.size > limit) return;
+              try {
+                const bytes = new Uint8Array(await vault.readBinary(file));
+                preloadedReads.set(editPath, {
+                  bytes,
+                  hash: md5(bytes),
+                  mtime: file.stat.mtime,
+                  size: file.stat.size,
+                });
+              } catch {
+                // 预读失败时在主流程按常规重新读取
+              }
+            }),
+          )
+        : Promise.resolve();
+
+    const [listing] = await Promise.all([listPromise, preloadPromise]);
     const remote = this.directory.get(this.binding.id);
     if (remote?.trashed || (!remote && Object.keys(state).length)) {
       this.resetSync();
@@ -979,37 +1430,79 @@ module.exports = class VaultSync extends Plugin {
       );
     }
     this.lastCheck = Date.now();
-    const { groups, changed, full } = listing;
+    if (remote?.encrypted && !this.binding.encrypted) {
+      this.binding.encrypted = true;
+      this.persist();
+    }
+    const cryptoCtx = await this.ensureVaultCrypto(
+      this.binding.id,
+      remote,
+      token,
+      undefined,
+      Boolean(this.binding.encrypted),
+    );
+    const encrypted = Boolean(cryptoCtx);
+    const notePrefix = (encrypted ? "bve1-" : "obs1-") + this.binding.id + "-";
+    const noteGroups = encrypted ? listing.encGroups : listing.groups;
+    const noteChanged = encrypted ? listing.encChanged : listing.changed;
+    const { full } = listing;
+
     if (full && !this.directory.get(this.binding.id)?.name) {
       await this.publishMarker(this.binding.id, this.binding.name);
     }
+
+    const noteKey = async (path) =>
+      encrypted ? cryptoCtx.keyFor("note:" + path) : md5(path);
+
+    // 将 edits 统一按当前模式（明文/密文）映射为对应的云端 key
+    const editKeys = new Map();
+    for (const editPath of edits.values()) {
+      if (allowed(editPath)) {
+        editKeys.set(await noteKey(editPath), editPath);
+      }
+    }
+
     const locals = new Map();
     if (full) {
-      for (const f of vault.getFiles())
-        if (allowed(f.path)) locals.set(md5(f.path), f);
+      for (const f of vault.getFiles()) {
+        if (allowed(f.path)) locals.set(await noteKey(f.path), f);
+      }
     } else {
       for (const key of new Set([
-        ...edits.keys(),
-        ...changed,
+        ...editKeys.keys(),
+        ...noteChanged,
         ...Object.keys(pending),
       ])) {
-        const path = edits.get(key) || state[key]?.path;
+        const path = editKeys.get(key) || state[key]?.path;
         const file = path && vault.getAbstractFileByPath(path);
         if (file?.stat && !file.children && allowed(file.path))
           locals.set(key, file);
       }
     }
+
     let sent = 0,
       received = 0,
       conflicts = 0,
       skipped = 0;
     const keys = new Set();
     const active = this.app.workspace.getActiveFile?.();
-    if (active && locals.has(md5(active.path))) keys.add(md5(active.path));
-    for (const key of edits.keys()) if (locals.has(key)) keys.add(key);
+    if (active && allowed(active.path)) {
+      const activeKey = await noteKey(active.path);
+      if (locals.has(activeKey)) keys.add(activeKey);
+    }
+    for (const key of editKeys.keys()) if (locals.has(key)) keys.add(key);
     for (const key of locals.keys()) keys.add(key);
-    for (const key of full ? groups.keys() : changed) keys.add(key);
-    for (const key of Object.keys(pending)) keys.add(key);
+    for (const key of full ? noteGroups.keys() : noteChanged) keys.add(key);
+    for (const key of Object.keys(pending)) {
+      if (!encrypted || state[key]?.encrypted) keys.add(key);
+    }
+
+    // ---------- 阶段 A：极速本地 stat 扫描与传输任务规划 ----------
+    const items = [];
+    const uploadTasks = [];
+    const pendingDeleteItems = [];
+    const prefetchFsIds = new Set();
+
     for (const key of keys) {
       if (this.closed) throw new Error("同步已停止");
       const file = locals.get(key);
@@ -1018,32 +1511,276 @@ module.exports = class VaultSync extends Plugin {
         skipped++;
         continue;
       }
-      const versions = groups.get(key) || new Map();
-      if (base && !versions.has(base.id)) {
+      const versions = noteGroups.get(key) || new Map();
+      if (base && (!encrypted || base.encrypted) && !versions.has(base.id)) {
         skipped++;
         continue;
       }
-      if (!file && !base && !versions.size) continue;
+      const effectiveBase =
+        base && (!encrypted || base.encrypted) ? base : undefined;
+      if (!file && !effectiveBase && !versions.size) continue;
       if (file && file.stat.size > limit) {
         skipped++;
         continue;
       }
-      const local = file && new Uint8Array(await vault.readBinary(file));
-      const hash = local ? md5(local) : null;
-      const path = file?.path || base?.path;
-      if (file && md5(path) !== key) {
+
+      // stat 缓存命中：本地 mtime 与 size 未变、非编辑触发且云端版本存在时跳过 readBinary 与 md5
+      const statHit = Boolean(
+        file &&
+          effectiveBase?.hash &&
+          effectiveBase.path === file.path &&
+          !editKeys.has(key) &&
+          Number.isFinite(file.stat?.mtime) &&
+          effectiveBase.statMtime === file.stat.mtime &&
+          effectiveBase.statSize === file.stat.size &&
+          versions.has(effectiveBase.id),
+      );
+
+      let local = null;
+      let hash = null;
+      if (statHit) {
+        hash = effectiveBase.hash;
+        // 进一步快速短路：本地未变、云端无新分支、无待删除记录时零开销直接跳过
+        const removal = pending[key];
+        if (!removal && versions.size) {
+          const quickHeads = orderNoteHeads(versions);
+          const seenSet = new Set(effectiveBase.seen || []);
+          const hasUnseenConflict = quickHeads
+            .slice(1)
+            .some((h) => !seenSet.has(h.id));
+          if (
+            quickHeads.length &&
+            quickHeads[0].id === effectiveBase.id &&
+            !hasUnseenConflict
+          ) {
+            continue;
+          }
+        }
+      } else if (file) {
+        const pre = preloadedReads.get(file.path);
+        if (
+          pre &&
+          pre.size === file.stat.size &&
+          pre.mtime === file.stat.mtime
+        ) {
+          local = pre.bytes;
+          hash = pre.hash;
+        } else {
+          local = new Uint8Array(await vault.readBinary(file));
+          hash = md5(local);
+        }
+      }
+
+      const path = file?.path || effectiveBase?.path;
+      if (file && (await noteKey(path)) !== key) {
         skipped++;
         continue;
       }
       const removal = pending[key];
-      const deleting =
+      const deleting = Boolean(
         !file &&
-        removal &&
-        base?.hash &&
-        base.path &&
-        !vault.getAbstractFileByPath(base.path);
-      if (deleting && removal.destination) {
-        const dest = md5(removal.destination);
+          removal &&
+          effectiveBase?.hash &&
+          effectiveBase.path &&
+          !vault.getAbstractFileByPath(effectiveBase.path),
+      );
+      if (deleting && ((await noteKey(path)) !== key || !allowed(path))) {
+        throw new Error("本地版本记录异常");
+      }
+
+      // 加密模式下无本地账本但云端已有版本：先预拉解密比对，避免随机 IV 造成重复上传
+      const deferCompareBeforeUpload = Boolean(
+        encrypted && !effectiveBase && file && versions.size > 0,
+      );
+
+      const item = {
+        key,
+        file,
+        base: effectiveBase,
+        versions,
+        local,
+        hash,
+        path,
+        removal,
+        deleting,
+        statHit,
+        deferCompareBeforeUpload,
+      };
+      items.push(item);
+
+      if (deleting) {
+        pendingDeleteItems.push(item);
+      } else if (file && hash !== effectiveBase?.hash && !deferCompareBeforeUpload) {
+        const parent = effectiveBase?.id || root;
+        const plainBytes = packet(path, parent, local);
+        const wireBytes = encrypted
+          ? await cryptoCtx.seal({
+              kind: "note",
+              key,
+              parent,
+              plaintext: plainBytes,
+              compressHint: path,
+            })
+          : plainBytes;
+        const id = md5(wireBytes);
+        if (versions.has(id)) {
+          state[key] = {
+            id,
+            hash,
+            path,
+            encrypted,
+            statMtime: file.stat?.mtime,
+            statSize: file.stat?.size,
+            seen: effectiveBase?.seen || [],
+          };
+          this.markHistoryDirty();
+        } else {
+          uploadTasks.push({
+            item,
+            key,
+            parent,
+            id,
+            remotePath:
+              dir + "/" + notePrefix + key + "-" + parent + "-" + id + ".bin",
+            bytes: wireBytes,
+            isDelete: false,
+          });
+        }
+      }
+
+      // 收集本轮可能需要从云端下载的版本 fsId，供批量 filemetas 预取
+      if (versions.size) {
+        const preHeads = orderNoteHeads(versions);
+        const seenSet = new Set(effectiveBase?.seen || []);
+        for (let i = 0; i < preHeads.length; i++) {
+          const h = preHeads[i];
+          if (!h.fsId) continue;
+          if (i === 0) {
+            if (h.id !== effectiveBase?.id || deferCompareBeforeUpload) {
+              prefetchFsIds.add(h.fsId);
+            }
+          } else if (!seenSet.has(h.id)) {
+            prefetchFsIds.add(h.fsId);
+          }
+        }
+      }
+    }
+
+    // ---------- 阶段 B：全双工并行——并发上传非删除文件 + 批量 filemetas 并发下载 ----------
+    const downloadedBytes = new Map();
+    const runUploadTask = async (task) => {
+      const { item, key, parent, id, remotePath, bytes, isDelete } = task;
+      if (!isDelete && item.path) this.uploadingPaths.set(item.path, key);
+      try {
+        await this.upload(remotePath, bytes, token);
+      } finally {
+        if (!isDelete && item.path) this.uploadingPaths.delete(item.path);
+      }
+      item.versions.set(id, { id, parent });
+      noteGroups.set(key, item.versions);
+      const entry = this.directory.get(this.binding.id);
+      if (entry) entry.updated = Math.floor(Date.now() / 1000);
+      sent++;
+      state[key] = {
+        id,
+        hash: isDelete ? null : item.hash,
+        path: item.path,
+        encrypted,
+        statMtime: isDelete ? undefined : item.file?.stat?.mtime,
+        statSize: isDelete ? undefined : item.file?.stat?.size,
+        seen: item.base?.seen || [],
+      };
+      this.markHistoryDirty();
+      await this.flushHistory(false);
+    };
+
+    await Promise.all([
+      uploadTasks.length
+        ? this.uploadPool.map(uploadTasks, runUploadTask, () => this.closed)
+        : Promise.resolve(),
+      prefetchFsIds.size
+        ? this.batchDownload([...prefetchFsIds], token).then((map) => {
+            for (const [fsId, bytes] of map) downloadedBytes.set(fsId, bytes);
+          })
+        : Promise.resolve(),
+    ]);
+
+    // ---------- 阶段 C：加密模式下无本地账本但内容与云端不一致的文件补传 ----------
+    const decodedVersions = new Map();
+    const fetchVersion = async (item, v) => {
+      const current = state[item.key];
+      if (
+        v.id === current?.id &&
+        (item.local || current.hash === null || item.statHit)
+      ) {
+        if (current.hash === null) {
+          return { path: item.path, data: new Uint8Array(), deleted: true };
+        }
+        if (!item.local && item.file) {
+          item.local = new Uint8Array(await vault.readBinary(item.file));
+        }
+        return { path: item.path, data: item.local, deleted: false };
+      }
+      const cacheId = item.key + ":" + v.id;
+      if (decodedVersions.has(cacheId)) return decodedVersions.get(cacheId);
+      let rawBytes = downloadedBytes.get(v.fsId);
+      if (!rawBytes) {
+        rawBytes = await this.download(v.fsId, token);
+        downloadedBytes.set(v.fsId, rawBytes);
+      }
+      const parsed = await this.decodeNoteVersion(
+        rawBytes,
+        v,
+        item.key,
+        cryptoCtx,
+      );
+      decodedVersions.set(cacheId, parsed);
+      return parsed;
+    };
+
+    const deferredUploadTasks = [];
+    for (const item of items) {
+      if (!item.deferCompareBeforeUpload) continue;
+      const heads = orderNoteHeads(item.versions);
+      if (!heads.length) continue;
+      const remoteWinner = await fetchVersion(item, heads[0]);
+      const remoteHash = remoteWinner.deleted ? null : md5(remoteWinner.data);
+      if (remoteHash !== item.hash) {
+        const parent = root;
+        const plainBytes = packet(item.path, parent, item.local);
+        const wireBytes = await cryptoCtx.seal({
+          kind: "note",
+          key: item.key,
+          parent,
+          plaintext: plainBytes,
+          compressHint: item.path,
+        });
+        const id = md5(wireBytes);
+        deferredUploadTasks.push({
+          item,
+          key: item.key,
+          parent,
+          id,
+          remotePath:
+            dir + "/" + notePrefix + item.key + "-" + parent + "-" + id + ".bin",
+          bytes: wireBytes,
+          isDelete: false,
+        });
+      }
+    }
+    if (deferredUploadTasks.length) {
+      await this.uploadPool.map(
+        deferredUploadTasks,
+        runUploadTask,
+        () => this.closed,
+      );
+    }
+
+    // ---------- 阶段 D：所有新文件/重命名目标传完后，校验并并发上传删除墓碑 ----------
+    const deleteTasks = [];
+    for (const item of pendingDeleteItems) {
+      if (item.removal.destination) {
+        const dest = await noteKey(item.removal.destination);
         const moved = locals.get(dest);
         if (
           !moved ||
@@ -1051,65 +1788,65 @@ module.exports = class VaultSync extends Plugin {
           moved.stat.size > limit ||
           md5(await vault.readBinary(moved)) !== state[dest].hash
         ) {
+          item.skipAfterDeleteCheck = true;
           skipped++;
           continue;
         }
       }
-      if (deleting && (md5(path) !== key || !allowed(path)))
-        throw new Error("本地版本记录异常");
-      if ((file && hash !== base?.hash) || deleting) {
-        const parent = base?.id || root;
-        const bytes = deleting
-          ? packet("\0" + path, parent, new Uint8Array())
-          : packet(path, parent, local);
-        const id = md5(bytes);
-        if (!versions.has(id)) {
-          this.uploading = deleting ? undefined : path;
-          try {
-            await this.upload(
-              dir + "/" + prefix + key + "-" + parent + "-" + id + ".bin",
-              bytes,
-              token,
-            );
-          } finally {
-            this.uploading = undefined;
-          }
-          versions.set(id, { id, parent });
-          groups.set(key, versions);
-          const entry = this.directory.get(this.binding.id);
-          if (entry) entry.updated = Math.floor(Date.now() / 1000);
-          sent++;
-        }
-        state[key] = { id, hash, path, seen: base?.seen || [] };
-        await this.saveData(this.history);
+      const parent = item.base?.id || root;
+      const plainBytes = packet("\0" + item.path, parent, new Uint8Array());
+      const wireBytes = encrypted
+        ? await cryptoCtx.seal({
+            kind: "note",
+            key: item.key,
+            parent,
+            plaintext: plainBytes,
+          })
+        : plainBytes;
+      const id = md5(wireBytes);
+      if (item.versions.has(id)) {
+        state[item.key] = {
+          id,
+          hash: null,
+          path: item.path,
+          encrypted,
+          seen: item.base?.seen || [],
+        };
+        this.markHistoryDirty();
+      } else {
+        deleteTasks.push({
+          item,
+          key: item.key,
+          parent,
+          id,
+          remotePath:
+            dir + "/" + notePrefix + item.key + "-" + parent + "-" + id + ".bin",
+          bytes: wireBytes,
+          isDelete: true,
+        });
       }
-      const parents = new Set([...versions.values()].map((v) => v.parent));
-      const heads = [...versions.values()].filter((v) => !parents.has(v.id));
-      for (const head of heads) {
-        let node = head;
-        head.depth = 1;
-        while (node.parent !== root) {
-          node = versions.get(node.parent);
-          if (!node || ++head.depth > versions.size)
-            throw new Error("版本链不完整，请稍后重试");
-        }
-      }
-      heads.sort((a, b) => b.depth - a.depth || (a.id < b.id ? -1 : 1));
+    }
+    if (deleteTasks.length) {
+      await this.uploadPool.map(deleteTasks, runUploadTask, () => this.closed);
+    }
+
+    // ---------- 阶段 E：有序安全落盘、冲突副本保留与本地状态对齐 ----------
+    for (const item of items) {
+      if (this.closed) throw new Error("同步已停止");
+      if (item.skipAfterDeleteCheck) continue;
+      const { key, file, versions, removal, deleting } = item;
+      const heads = orderNoteHeads(versions);
       if (!heads.length) continue;
       const current = state[key];
       const winner = heads[0];
-      const fetchVersion = async (v) => {
-        if (v.id === current?.id && (local || current.hash === null))
-          return { path, data: local, deleted: current.hash === null };
-        return unpack(await this.download(v.fsId, token), v, key);
-      };
       const seen = new Set(current?.seen || []);
-      const incoming = await fetchVersion(winner);
+      const incoming = await fetchVersion(item, winner);
       if (file && file.path !== incoming.path)
         throw new Error("同步期间路径变化，请重试");
+
       for (const other of heads.slice(1)) {
         if (seen.has(other.id)) continue;
-        const copy = await fetchVersion(other);
+        const copy = await fetchVersion(item, other);
         if (
           !copy.deleted &&
           (incoming.deleted || md5(copy.data) !== md5(incoming.data))
@@ -1126,23 +1863,30 @@ module.exports = class VaultSync extends Plugin {
         }
         seen.add(other.id);
       }
+
       const nextHash = incoming.deleted ? null : md5(incoming.data);
-      if (nextHash !== hash) {
+      let wroteFile = false;
+      if (nextHash !== item.hash) {
         if (this.closed) throw new Error("同步已停止");
-        if (!file) await this.create(incoming.path, incoming.data);
-        else {
+        if (!file) {
+          await this.create(incoming.path, incoming.data);
+          wroteFile = true;
+        } else {
+          if (!item.local) {
+            item.local = new Uint8Array(await vault.readBinary(file));
+          }
           if (
-            file.path !== path ||
-            md5(await vault.readBinary(file)) !== hash
+            file.path !== item.path ||
+            md5(await vault.readBinary(file)) !== item.hash
           ) {
-            this.dirty.set(key, path);
+            this.dirty.set(md5(item.path), item.path);
             this.queued = true;
             skipped++;
             continue;
           }
-          // Obsidian can still have keystrokes in its editor before vault.modify fires.
-          if (editorHasPendingText(this.app.workspace, file, local)) {
-            this.dirty.set(key, path);
+          // Obsidian 编辑器中可能存在尚未落盘的输入缓冲
+          if (editorHasPendingText(this.app.workspace, file, item.local)) {
+            this.dirty.set(md5(item.path), item.path);
             continue;
           }
           if (incoming.deleted) {
@@ -1150,8 +1894,8 @@ module.exports = class VaultSync extends Plugin {
           } else if (file.extension.toLowerCase() === "md") {
             await vault.process(file, (text) => {
               if (
-                md5(encode(text)) !== hash ||
-                editorHasPendingText(this.app.workspace, file, local)
+                md5(encode(text)) !== item.hash ||
+                editorHasPendingText(this.app.workspace, file, item.local)
               ) {
                 throw new Error("笔记正在编辑，稍后重试");
               }
@@ -1160,33 +1904,123 @@ module.exports = class VaultSync extends Plugin {
                 ignoreBOM: true,
               }).decode(incoming.data);
             });
-          } else await vault.modifyBinary(file, incoming.data.buffer);
+          } else {
+            await vault.modifyBinary(file, toArrayBuffer(incoming.data));
+          }
+          wroteFile = true;
         }
         received++;
       }
+
+      const latestFile = incoming.deleted
+        ? null
+        : vault.getAbstractFileByPath(incoming.path) || file;
+      const latestMtime = latestFile?.stat?.mtime;
+      const latestSize = latestFile?.stat?.size;
       if (
         !current?.path ||
         current.id !== winner.id ||
-        seen.size !== current.seen?.length
+        current.hash !== nextHash ||
+        current.encrypted !== encrypted ||
+        seen.size !== (current.seen?.length || 0) ||
+        wroteFile ||
+        (latestMtime !== undefined && current.statMtime !== latestMtime)
       ) {
         state[key] = {
           id: winner.id,
           path: incoming.path,
           hash: nextHash,
+          encrypted,
+          statMtime: latestMtime,
+          statSize: latestSize,
           seen: [...seen],
         };
-        await this.saveData(this.history);
+        this.markHistoryDirty();
+        await this.flushHistory(false);
       }
       if (
         pending[key] &&
         (state[key]?.hash === null ||
           (pending[key] === removal &&
-            (deleting || vault.getAbstractFileByPath(path))))
+            (deleting || vault.getAbstractFileByPath(item.path))))
       ) {
         delete pending[key];
         this.saveRemovals();
       }
     }
+
+    // ---------- 阶段 F：明文仓库一键开启加密过渡期——兼容捞取旧 obs1- 中尚未迁移的文件 ----------
+    if (encrypted && full && listing.groups.size) {
+      const legacyToFetch = [];
+      for (const [legacyKey, legacyVersions] of listing.groups) {
+        if (!legacyVersions.size) continue;
+        const legacyHeads = orderNoteHeads(legacyVersions);
+        if (!legacyHeads.length || !legacyHeads[0].fsId) continue;
+        legacyToFetch.push({ legacyKey, head: legacyHeads[0] });
+      }
+      if (legacyToFetch.length) {
+        const legacyMap = await this.batchDownload(
+          legacyToFetch.map((x) => x.head.fsId),
+          token,
+        );
+        const migrateUploadTasks = [];
+        for (const { legacyKey, head } of legacyToFetch) {
+          const raw = legacyMap.get(head.fsId);
+          if (!raw) continue;
+          let parsed;
+          try {
+            parsed = unpack(raw, head, legacyKey);
+          } catch {
+            continue;
+          }
+          if (parsed.deleted) continue;
+          const encKey = await noteKey(parsed.path);
+          if (noteGroups.has(encKey) || state[encKey]?.encrypted) continue;
+          if (vault.getAbstractFileByPath(parsed.path)) continue;
+          await this.create(parsed.path, parsed.data);
+          received++;
+          const migratedFile = vault.getAbstractFileByPath(parsed.path);
+          const dataHash = md5(parsed.data);
+          const plainBytes = packet(parsed.path, root, parsed.data);
+          const wireBytes = await cryptoCtx.seal({
+            kind: "note",
+            key: encKey,
+            parent: root,
+            plaintext: plainBytes,
+            compressHint: parsed.path,
+          });
+          const newId = md5(wireBytes);
+          const versions = noteGroups.get(encKey) || new Map();
+          migrateUploadTasks.push({
+            item: {
+              key: encKey,
+              file: migratedFile,
+              base: undefined,
+              versions,
+              local: parsed.data,
+              hash: dataHash,
+              path: parsed.path,
+            },
+            key: encKey,
+            parent: root,
+            id: newId,
+            remotePath:
+              dir + "/" + notePrefix + encKey + "-" + root + "-" + newId + ".bin",
+            bytes: wireBytes,
+            isDelete: false,
+          });
+        }
+        if (migrateUploadTasks.length) {
+          await this.uploadPool.map(
+            migrateUploadTasks,
+            runUploadTask,
+            () => this.closed,
+          );
+        }
+      }
+    }
+
+    // ---------- 阶段 G：第三方插件并发加密/明文同步 ----------
     const scanLocalAddons = Boolean(
       this.syncAddons &&
         (full ||
@@ -1197,8 +2031,10 @@ module.exports = class VaultSync extends Plugin {
       token,
       dir,
       scope,
-      addonGroups: listing.addonGroups,
-      addonChanged: listing.addonChanged,
+      addonGroups: encrypted ? listing.encAddonGroups : listing.addonGroups,
+      addonChanged: encrypted ? listing.encAddonChanged : listing.addonChanged,
+      legacyAddonGroups: encrypted ? listing.addonGroups : null,
+      cryptoCtx,
       scanLocal: scanLocalAddons,
       full,
     });
@@ -1206,10 +2042,15 @@ module.exports = class VaultSync extends Plugin {
       this.lastAddonScan = Date.now();
       this.addonRescan = false;
     }
+
+    await this.flushHistory(true);
+
     this.cache = {
       scope,
-      groups,
+      groups: listing.groups,
       addonGroups: listing.addonGroups,
+      encGroups: listing.encGroups,
+      encAddonGroups: listing.encAddonGroups,
       newest: listing.newest,
       recent: listing.recent,
       started: listing.started,
@@ -1312,6 +2153,42 @@ module.exports = class VaultSync extends Plugin {
     return this.refreshDirectory();
   }
 
+  async locateUploadHost(path, uploadid, token, forceRefresh = false) {
+    if (
+      !forceRefresh &&
+      this.uploadHostCache &&
+      Date.now() < this.uploadHostCache.expires
+    ) {
+      return this.uploadHostCache.host;
+    }
+    if (!forceRefresh && this.locateHostPromise) {
+      return this.locateHostPromise;
+    }
+    const req = (async () => {
+      const { result: location } = await json(
+        "获取上传域名",
+        endpoint("https://d.pcs.baidu.com/rest/2.0/pcs/file", {
+          method: "locateupload",
+          appid: "250528",
+          access_token: token,
+          path,
+          uploadid,
+          upload_version: "2.0",
+        }),
+      );
+      if (!location.host) throw new Error("百度未返回上传域名");
+      const host = trustedUrl("https://" + location.host);
+      this.uploadHostCache = { host, expires: Date.now() + 5 * 60 * 1000 };
+      return host;
+    })();
+    this.locateHostPromise = req;
+    try {
+      return await req;
+    } finally {
+      if (this.locateHostPromise === req) this.locateHostPromise = null;
+    }
+  }
+
   async upload(path, bytes, token) {
     const blocks = [];
     for (let offset = 0; offset < bytes.length; offset += chunkSize) {
@@ -1337,20 +2214,11 @@ module.exports = class VaultSync extends Plugin {
     if (!Array.isArray(init.block_list))
       throw new Error("百度未返回待上传分片列表");
     if (init.block_list.length) {
-      const { result: location } = await json(
-        "获取上传域名",
-        endpoint("https://d.pcs.baidu.com/rest/2.0/pcs/file", {
-          method: "locateupload",
-          appid: "250528",
-          access_token: token,
-          path,
-          uploadid: init.uploadid,
-          upload_version: "2.0",
-        }),
+      const usedCache = Boolean(
+        this.uploadHostCache && Date.now() < this.uploadHostCache.expires,
       );
-      if (!location.host) throw new Error("百度未返回上传域名");
-      const host = trustedUrl("https://" + location.host);
-      for (const index of init.block_list) {
+      let host = await this.locateUploadHost(path, init.uploadid, token, false);
+      const uploadOnePart = async (index, targetHost) => {
         if (this.closed) throw new Error("同步已停止");
         if (!Number.isInteger(index) || !blocks[index])
           throw new Error("分片编号异常");
@@ -1358,7 +2226,7 @@ module.exports = class VaultSync extends Plugin {
           index * chunkSize,
           (index + 1) * chunkSize,
         );
-        const url = endpoint(host.origin + "/rest/2.0/pcs/superfile2", {
+        const url = endpoint(targetHost.origin + "/rest/2.0/pcs/superfile2", {
           method: "upload",
           type: "tmpfile",
           access_token: token,
@@ -1381,6 +2249,28 @@ module.exports = class VaultSync extends Plugin {
         });
         if (part.md5 !== blocks[index])
           throw new Error("分片的 MD5 与百度返回值不一致");
+      };
+
+      const sendParts = async (targetHost) => {
+        if (init.block_list.length === 1) {
+          await uploadOnePart(init.block_list[0], targetHost);
+        } else {
+          await this.chunkPool.map(
+            init.block_list,
+            (idx) => uploadOnePart(idx, targetHost),
+            () => this.closed,
+          );
+        }
+      };
+
+      try {
+        await sendParts(host);
+      } catch (error) {
+        if (!usedCache || this.closed) throw error;
+        // 缓存的上传节点失效时刷新节点并重试一次
+        this.uploadHostCache = null;
+        host = await this.locateUploadHost(path, init.uploadid, token, true);
+        await sendParts(host);
       }
     }
     await json(
@@ -1389,18 +2279,44 @@ module.exports = class VaultSync extends Plugin {
       postForm({ ...fields, uploadid: init.uploadid }),
     );
   }
-  async download(fsId, token) {
-    const { result } = await json(
-      "查询版本文件",
-      endpoint("https://pan.baidu.com/rest/2.0/xpan/multimedia", {
-        method: "filemetas",
-        access_token: token,
-        fsids: "[" + fsId + "]",
-        dlink: "1",
-      }),
+  async fetchDownloadLinks(fsIds, token) {
+    const unique = [
+      ...new Set(fsIds.filter((id) => id !== undefined && id !== null).map(String)),
+    ];
+    const links = new Map();
+    if (!unique.length) return links;
+    const batches = chunkArray(unique, 100);
+    await this.downloadPool.map(
+      batches,
+      async (batch) => {
+        const { raw } = await json(
+          "查询版本文件",
+          endpoint("https://pan.baidu.com/rest/2.0/xpan/multimedia", {
+            method: "filemetas",
+            access_token: token,
+            fsids: "[" + batch.join(",") + "]",
+            dlink: "1",
+          }),
+        );
+        const parsed = JSON.parse(
+          raw.replace(/"fs_id"\s*:\s*(\d+)/g, '"fs_id":"$1"'),
+        );
+        const list = Array.isArray(parsed.list) ? parsed.list : [];
+        if (list.length === 1 && batch.length === 1 && list[0]?.dlink) {
+          links.set(batch[0], list[0].dlink);
+          return;
+        }
+        for (const entry of list) {
+          if (entry?.fs_id && entry?.dlink) {
+            links.set(String(entry.fs_id), entry.dlink);
+          }
+        }
+      },
+      () => this.closed,
     );
-    const link = result.list?.[0]?.dlink;
-    if (!link) throw new Error("百度未返回文件下载地址");
+    return links;
+  }
+  async fetchByLink(link, token) {
     const url = trustedUrl(link);
     url.hash = "";
     const separator = url.search ? "&" : "?";
@@ -1411,5 +2327,33 @@ module.exports = class VaultSync extends Plugin {
     if (response.status !== 200)
       throw new Error("下载版本文件：HTTP " + response.status);
     return new Uint8Array(response.arrayBuffer);
+  }
+  async batchDownload(fsIds, token) {
+    const unique = [
+      ...new Set(fsIds.filter((id) => id !== undefined && id !== null).map(String)),
+    ];
+    const result = new Map();
+    if (!unique.length) return result;
+    const links = await this.fetchDownloadLinks(unique, token);
+    await this.downloadPool.map(
+      unique,
+      async (fsId) => {
+        let link = links.get(fsId);
+        if (!link) {
+          const fallback = await this.fetchDownloadLinks([fsId], token);
+          link = fallback.get(fsId);
+        }
+        if (!link) throw new Error("百度未返回文件下载地址");
+        result.set(fsId, await this.fetchByLink(link, token));
+      },
+      () => this.closed,
+    );
+    return result;
+  }
+  async download(fsId, token) {
+    const links = await this.fetchDownloadLinks([fsId], token);
+    const link = links.get(String(fsId));
+    if (!link) throw new Error("百度未返回文件下载地址");
+    return this.fetchByLink(link, token);
   }
 };

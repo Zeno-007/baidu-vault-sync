@@ -3,6 +3,15 @@ const crypto = require("node:crypto");
 let failPart = false,
   reads = 0,
   lists = 0,
+  locateCalls = 0,
+  filemetasCalls = 0,
+  deviceCodeCalls = 0,
+  tokenRefreshCalls = 0,
+  nextAccessToken = "test",
+  throttleRemaining = 0,
+  netDelayMs = 0,
+  inFlight = 0,
+  maxInFlight = 0,
   seq = 100,
   offline = false;
 let blockNext,
@@ -31,18 +40,22 @@ const obs = {
       typeof req.body === "string" ? req.body : "",
     );
     const ok = (obj) => ({ status: 200, text: JSON.stringify(obj) });
-    if (url.pathname.endsWith("/device/code"))
+    if (url.pathname.endsWith("/device/code")) {
+      deviceCodeCalls++;
       return ok({
         device_code: "code",
         user_code: "abc",
         verification_url: "https://openapi.baidu.com/device",
       });
-    if (url.pathname.endsWith("/token"))
+    }
+    if (url.pathname.endsWith("/token")) {
+      if (q.get("grant_type") === "refresh_token") tokenRefreshCalls++;
       return ok({
-        access_token: "test",
+        access_token: nextAccessToken,
         refresh_token: "renew",
         expires_in: 3600,
       });
+    }
     requests.push(method);
     if (method === "uinfo")
       return {
@@ -92,41 +105,69 @@ const obs = {
         uploadid: "x",
         block_list: JSON.parse(form.get("block_list")).map((_, i) => i),
       });
-    if (method === "locateupload") return ok({ host: "c.pcs.baidu.com" });
+    if (method === "locateupload") {
+      locateCalls++;
+      return ok({ host: "c.pcs.baidu.com" });
+    }
     if (method === "upload") {
-      const b = Buffer.from(req.body),
-        data = b.subarray(b.indexOf("\r\n\r\n") + 4, b.lastIndexOf("\r\n--"));
-      if (failPart && q.get("partseq") === "1") throw Error("offline");
-      const path = q.get("path");
-      pending.set(
-        path,
-        q.get("partseq") === "0"
-          ? data
-          : Buffer.concat([pending.get(path), data]),
-      );
-      return ok({ md5: crypto.createHash("md5").update(data).digest("hex") });
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      try {
+        if (netDelayMs > 0) await new Promise((r) => setTimeout(r, netDelayMs));
+        if (throttleRemaining > 0) {
+          throttleRemaining--;
+          return ok({ errno: 31034 });
+        }
+        const b = Buffer.from(req.body),
+          data = b.subarray(b.indexOf("\r\n\r\n") + 4, b.lastIndexOf("\r\n--"));
+        if (failPart && q.get("partseq") === "1") throw Error("offline");
+        const path = q.get("path");
+        const partSeq = Number(q.get("partseq"));
+        if (!pending.has(path)) pending.set(path, new Map());
+        pending.get(path).set(partSeq, data);
+        return ok({ md5: crypto.createHash("md5").update(data).digest("hex") });
+      } finally {
+        inFlight--;
+      }
     }
     if (method === "create") {
       const path = form.get("path");
-      assert.equal(pending.get(path).length, Number(form.get("size")));
+      const partsMap = pending.get(path);
+      const blocks = JSON.parse(form.get("block_list"));
+      const ordered = [];
+      for (let i = 0; i < blocks.length; i++) ordered.push(partsMap.get(i));
+      const fullData = Buffer.concat(ordered);
+      assert.equal(fullData.length, Number(form.get("size")));
       const id = ++seq;
       files.set(path, {
         id,
         time: id,
-        data: pending.get(path),
+        data: fullData,
       });
+      pending.delete(path);
       return ok({ errno: 0 });
     }
-    if (method === "filemetas")
+    if (method === "filemetas") {
+      filemetasCalls++;
+      const fsids = JSON.parse(q.get("fsids"));
       return ok({
-        list: [
-          { dlink: "https://d.pcs.baidu.com/" + JSON.parse(q.get("fsids"))[0] },
-        ],
+        list: fsids.map((id) => ({
+          fs_id: id,
+          dlink: "https://d.pcs.baidu.com/" + id,
+        })),
       });
-    const f = [...files.values()].find(
-      (x) => x.id === Number(url.pathname.slice(1)),
-    );
-    return { status: 200, arrayBuffer: Uint8Array.from(f.data).buffer };
+    }
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    try {
+      if (netDelayMs > 0) await new Promise((r) => setTimeout(r, netDelayMs));
+      const f = [...files.values()].find(
+        (x) => x.id === Number(url.pathname.slice(1)),
+      );
+      return { status: 200, arrayBuffer: Uint8Array.from(f.data).buffer };
+    } finally {
+      inFlight--;
+    }
   },
 };
 const Module = require("module"),
@@ -364,11 +405,20 @@ async function device(group = "test", options = {}) {
   const data = options.data || new Map(),
     p = new Sync();
   const addonEnv = options.withAddons ? createVirtualAddonEnv(options) : null;
+  const mtimes = new Map();
+  let mtimeClock = 10000;
+  let saveDataCount = 0;
+  const setMtime = (path) => mtimes.set(path, ++mtimeClock);
+  if (options.trackMtime) {
+    for (const k of data.keys()) setMtime(k);
+  }
   let savedHistory = options.history || {};
   const file = (path) => ({
     path,
     extension: path.split(".").pop(),
-    stat: { size: data.get(path).length },
+    stat: options.trackMtime
+      ? { size: data.get(path).length, mtime: mtimes.get(path) || setMtime(path) }
+      : { size: data.get(path).length },
   });
   const events = new (require("events").EventEmitter)();
   const vault = {
@@ -379,6 +429,7 @@ async function device(group = "test", options = {}) {
     trash: async (f) => {
       p.trash.set(f.path, data.get(f.path));
       data.delete(f.path);
+      mtimes.delete(f.path);
       events.emit("delete", f);
     },
     getFiles: () => [...data.keys()].map(file),
@@ -388,10 +439,16 @@ async function device(group = "test", options = {}) {
     createBinary: (path, b) => {
       assert(!data.has(path));
       data.set(path, Buffer.from(b));
+      if (options.trackMtime) setMtime(path);
     },
-    process: (f, fn) =>
-      data.set(f.path, Buffer.from(fn(data.get(f.path).toString()))),
-    modifyBinary: (f, b) => data.set(f.path, Buffer.from(b)),
+    process: (f, fn) => {
+      data.set(f.path, Buffer.from(fn(data.get(f.path).toString())));
+      if (options.trackMtime) setMtime(f.path);
+    },
+    modifyBinary: (f, b) => {
+      data.set(f.path, Buffer.from(b));
+      if (options.trackMtime) setMtime(f.path);
+    },
   };
   Object.assign(p, {
     app: {
@@ -405,6 +462,13 @@ async function device(group = "test", options = {}) {
     manifest: { id: "baidu-vault-sync" },
     isMobile: Boolean(options.isMobile),
     addonEnv,
+    mtimes,
+    touchFile: (path, buf) => {
+      data.set(path, buf);
+      setMtime(path);
+    },
+    getSaveDataCount: () => saveDataCount,
+    resetSaveDataCount: () => (saveDataCount = 0),
     events,
     trash: new Map(),
     loadData: async () => savedHistory,
@@ -426,6 +490,7 @@ async function device(group = "test", options = {}) {
     appKey: "test",
     group: "test",
     saveData: async (next) => {
+      saveDataCount++;
       savedHistory = next;
     },
     data,
@@ -1125,6 +1190,9 @@ async function testVaultManagement() {
 
   await testCloudManager();
   await testAddonSync();
+  await testPerformanceOptimization();
+  await testEndToEndEncryption();
+  await testQuickAuth();
   const d = await device("独立");
   await d.sync();
   assert.equal(d.data.size, 0);
@@ -1515,5 +1583,400 @@ async function testAddonSync() {
 
   console.log(
     "PASS: third-party plugin sync (versions, settings, conflicts, desktop-only on mobile, custom configDir, exclusions, trash on uninstall, reinstall, reload fallback, cloud purge, reupload after delete)",
+  );
+}
+
+async function testPerformanceOptimization() {
+  const sender = await device(null, { trackMtime: true });
+  const receiver = await device(null, { trackMtime: true });
+  for (let i = 0; i < 30; i++) {
+    sender.touchFile("笔记/第" + i + "篇.md", Buffer.from("快速同步内容 ".repeat(40) + i));
+  }
+  const bigFile = crypto.randomBytes(9 * 1024 * 1024);
+  sender.touchFile("大附件.pdf", bigFile);
+
+  // 1. 验证并发上传、节点缓存（仅 1 次 locateupload）、大文件分片并发及合并落盘
+  locateCalls = 0;
+  filemetasCalls = 0;
+  maxInFlight = 0;
+  netDelayMs = 12;
+  sender.resetSaveDataCount();
+  await sender.bindVault({ name: "极速测试库" });
+  const vid = sender.binding.id;
+  assert.equal(locateCalls, 1, "31 个文件上传应复用缓存上传节点，仅调用 1 次 locateupload");
+  assert(maxInFlight >= 3, "应开启并发上传池，实际并发峰值=" + maxInFlight);
+  assert(
+    sender.getSaveDataCount() <= 6,
+    "应合并保存账本而非每文件写盘，实际写盘次数=" + sender.getSaveDataCount(),
+  );
+
+  // 2. 验证批量 filemetas（31 个文件仅 1 次 filemetas）与并发下载
+  filemetasCalls = 0;
+  maxInFlight = 0;
+  receiver.resetSaveDataCount();
+  await receiver.bindVault({ id: vid });
+  assert.equal(filemetasCalls, 1, "31 个文件下载应合并为 1 次批量 filemetas 请求");
+  assert(maxInFlight >= 4, "应开启并发下载池，实际并发峰值=" + maxInFlight);
+  assert.equal(receiver.data.size, 31);
+  assert.deepEqual(receiver.data.get("大附件.pdf"), bigFile);
+  assert(receiver.getSaveDataCount() <= 6);
+  netDelayMs = 0;
+
+  // 3. 验证 stat (mtime + size) 快速跳过缓存：全量重扫 0 次磁盘读，改 1 篇仅读 1 次
+  reads = 0;
+  await sender.sync("full");
+  assert.equal(reads, 0, "全量扫描未改动文件应命中 stat 缓存实现 0 磁盘读");
+  await receiver.sync("full");
+  assert.equal(reads, 0);
+
+  sender.touchFile("笔记/第5篇.md", Buffer.from("仅修改第五篇"));
+  reads = 0;
+  await sender.sync("full");
+  assert.equal(reads, 1, "仅修改 1 篇时全量扫描应只读取改动的 1 篇");
+  await receiver.sync("full");
+  assert.equal(receiver.data.get("笔记/第5篇.md").toString(), "仅修改第五篇");
+
+  // 4. 验证遇到百度 31034 限频时自适应降并发退避重试并成功完成
+  for (let i = 0; i < 6; i++) {
+    sender.touchFile("限频/文件" + i + ".md", Buffer.from("限频重试" + i));
+  }
+  throttleRemaining = 2;
+  await sender.sync("full");
+  assert.equal(throttleRemaining, 0);
+  await receiver.sync("full");
+  for (let i = 0; i < 6; i++) {
+    assert.equal(receiver.data.get("限频/文件" + i + ".md").toString(), "限频重试" + i);
+  }
+
+  sender.unlink();
+  receiver.unlink();
+  console.log(
+    "PASS: speed optimizations (concurrent upload/download pool, locateupload cache, batch filemetas, chunk concurrency, stat skip cache, coalesced saveData, 31034 rate-limit retry)",
+  );
+}
+
+async function testEndToEndEncryption() {
+  const pass = "ABCD-EFGH-JKLM-NPQR-STUV-2345";
+  const a = await device(null, { withAddons: true, trackMtime: true });
+  const b = await device(null, { withAddons: true, trackMtime: true, skipLogin: true });
+  const secretText = "这是绝密日记内容-银行卡号99887766-" + "重复可压缩正文".repeat(300);
+  const secretPath = "私密/我的秘密日记.md";
+  a.touchFile(secretPath, Buffer.from(secretText));
+  a.touchFile("照片.png", Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3]));
+  await a.addonEnv.installPlugin("ai-helper", {
+    version: "1.5.0",
+    main: "console.log('encrypted-addon-code');".repeat(20),
+    dataJson: { openaiApiKey: "sk-top-secret-key-123456" },
+    enabled: true,
+  });
+
+  // 1. 新建端到端加密云端仓库
+  await a.bindVault({ name: "加密私人库", encrypt: true, passphrase: pass });
+  const encVaultId = a.binding.id;
+
+  const vaultCloudFiles = [...files.entries()].filter(
+    ([p]) =>
+      p.includes("-" + encVaultId + "-") || p.endsWith("-" + encVaultId + ".json"),
+  );
+  assert(
+    vaultCloudFiles.some(([p]) => p.endsWith("/bvs2-enc-" + encVaultId + ".json")),
+    "云端应存在加密元数据标记 bvs2-enc",
+  );
+  assert(
+    vaultCloudFiles.some(([p]) => p.includes("/bve1-" + encVaultId + "-")),
+    "云端笔记应使用密文前缀 bve1",
+  );
+  assert(
+    vaultCloudFiles.some(([p]) => p.includes("/bve3-" + encVaultId + "-")),
+    "云端插件应使用密文前缀 bve3",
+  );
+  assert(
+    !vaultCloudFiles.some(
+      ([p]) =>
+        p.includes("/obs1-" + encVaultId + "-") ||
+        p.includes("/bvs3-" + encVaultId + "-"),
+    ),
+    "新建加密仓库不应上传任何明文前缀文件",
+  );
+  // 校验文件名盲化：绝不含裸 md5(secretPath)
+  assert(
+    !vaultCloudFiles.some(([p]) => p.includes(md5(secretPath))),
+    "加密文件名应使用 HMAC 盲化键，绝不能泄露裸路径 MD5",
+  );
+  // 校验网盘密文字节绝不包含明文正文、路径、插件 API Key，且重复文本经过压缩明显小于原文
+  let encryptedNoteSize = 0;
+  for (const [p, f] of vaultCloudFiles) {
+    const rawStr = f.data.toString("utf8");
+    assert(!rawStr.includes("银行卡号99887766"), "密文中不得出现笔记明文");
+    assert(!rawStr.includes("我的秘密日记"), "密文中不得出现原始路径明文");
+    assert(!rawStr.includes("sk-top-secret-key-123456"), "密文中不得出现插件密钥明文");
+    if (p.includes("/bve1-" + encVaultId + "-") && f.data.length > 80) {
+      encryptedNoteSize = f.data.length;
+    }
+  }
+  assert(
+    encryptedNoteSize > 0 && encryptedNoteSize < Buffer.byteLength(secretText) * 0.4,
+    "文本压缩后再加密应大幅减小传输体积，实际大小=" + encryptedNoteSize,
+  );
+
+  // 2. 错误口令在绑定前直接拒绝
+  const wrongClient = await device(null, { withAddons: true });
+  await assert.rejects(
+    wrongClient.bindVault({ id: encVaultId, passphrase: "WRONG-PASSWORD-9999" }),
+    /口令错误/,
+  );
+  assert.equal(wrongClient.binding, null);
+
+  // 3. 配对二维码勾选附带加密口令 -> 设备 B 导入配对后免手输直接解锁同步
+  const pairBundle = await a.makePairing({ includePassphrase: true });
+  await b.importPairing(pairBundle.link, pairBundle.code);
+  await b.connect();
+  assert.equal(b.getSavedPassphrase(encVaultId), pass);
+  assert(b.directory.get(encVaultId).encrypted);
+  await b.bindVault({ id: encVaultId });
+  assert.equal(b.data.get(secretPath).toString(), secretText);
+  assert.deepEqual(b.data.get("照片.png"), a.data.get("照片.png"));
+  assert.deepEqual(
+    JSON.parse(
+      b.addonEnv.fsMap.get(".obsidian/plugins/ai-helper/data.json").toString(),
+    ),
+    { openaiApiKey: "sk-top-secret-key-123456" },
+  );
+  assert(b.addonEnv.manager.enabledPlugins.has("ai-helper"));
+
+  // 4. 密文并发冲突副本与重命名/删除同步
+  a.touchFile(secretPath, Buffer.from("加密冲突版本A"));
+  b.touchFile(secretPath, Buffer.from("加密冲突版本B"));
+  await a.sync("full");
+  await b.sync("full");
+  await a.sync("full");
+  assert.equal(a.data.get(secretPath).toString(), b.data.get(secretPath).toString());
+  assert(
+    [...a.data.keys()].some((k) => k.includes(".sync-conflict-")),
+    "密文并发修改应保留冲突副本",
+  );
+
+  // 密文重命名
+  const renamed = "私密/已改名.md";
+  a.touchFile(renamed, a.data.get(secretPath));
+  a.data.delete(secretPath);
+  a.events.emit("rename", { path: renamed }, secretPath);
+  await a.sync("full");
+  await b.sync("full");
+  assert(b.data.has(renamed));
+  assert(!b.data.has(secretPath));
+
+  // 5. 防篡改与 AAD 校验：篡改密文字节或替换文件名伪装均必须拒绝解密
+  const bveEntries = [...files.entries()].filter(([p]) =>
+    p.includes("/bve1-" + encVaultId + "-"),
+  );
+  const bveEntry = bveEntries[bveEntries.length - 1];
+  const savedGood = Buffer.from(bveEntry[1].data);
+  const tampered = Buffer.from(savedGood);
+  tampered[tampered.length - 1] ^= 0xff;
+  bveEntry[1].data = tampered;
+  const freshCheck = await device(null, { withAddons: true });
+  await assert.rejects(
+    freshCheck.bindVault({ id: encVaultId, passphrase: pass }),
+    /完整性校验失败/,
+  );
+  bveEntry[1].data = savedGood;
+  // 即使攻击者同步伪造新的文件名哈希，AES-GCM AAD 仍应拒绝移花接木
+  const fakeKeyPath =
+    "/apps/笔记/bve1-" +
+    encVaultId +
+    "-" +
+    "f".repeat(32) +
+    "-" +
+    "0".repeat(32) +
+    "-" +
+    md5(savedGood) +
+    ".bin";
+  files.set(fakeKeyPath, { id: ++seq, time: seq, data: savedGood });
+  const freshAad = await device(null, { withAddons: true });
+  await assert.rejects(
+    freshAad.bindVault({ id: encVaultId, passphrase: pass }),
+    /解密或防篡改校验失败/,
+  );
+  files.delete(fakeKeyPath);
+  freshCheck.unlink();
+  freshAad.unlink();
+
+  // 6. 已有明文仓库一键开启端到端加密（平滑过渡 + 兼容读取旧明文 + 随机 IV 零冗余分叉）
+  const plainA = await device(null, { withAddons: true, trackMtime: true });
+  const plainB = await device(null, { withAddons: true, trackMtime: true });
+  plainA.touchFile("旧笔记1.md", Buffer.from("原本明文1"));
+  plainA.touchFile("旧笔记2.md", Buffer.from("原本明文2"));
+  await plainA.addonEnv.installPlugin("legacy-mod", {
+    version: "1.0.0",
+    dataJson: { mode: "plain" },
+    enabled: true,
+  });
+  await plainA.bindVault({ name: "旧明文升加密" });
+  const plainVaultId = plainA.binding.id;
+  await plainB.bindVault({ id: plainVaultId });
+  assert.equal(plainB.data.get("旧笔记1.md").toString(), "原本明文1");
+
+  // plainA 再传一篇仅在旧明文 obs1- 的笔记，plainB 还没拉取过
+  plainA.touchFile("仅旧明文.md", Buffer.from("等加密时顺便迁移"));
+  await plainA.sync("full");
+
+  // plainB 一键开启端到端加密
+  const migratePass = "MIGRATE-KEY-2026-8888";
+  await plainB.enableEncryption(migratePass);
+  assert(plainB.directory.get(plainVaultId).encrypted);
+  // 兼容捞取了仅存于旧 obs1- 的文件并一起以密文上云
+  assert.equal(plainB.data.get("仅旧明文.md").toString(), "等加密时顺便迁移");
+
+  // plainA 尚未输入口令，同步应自动暂停并提示输入口令，绝不再上传明文
+  const filesBeforeBlocked = files.size;
+  plainA.touchFile("旧笔记2.md", Buffer.from("A离线改动2"));
+  await assert.rejects(plainA.sync("full"), /加密口令/);
+  assert.equal(plainA.auto, false);
+  assert.equal(files.size, filesBeforeBlocked);
+
+  // plainA 输入正确口令解锁同步：内容相同的「旧笔记1.md」「仅旧明文.md」与「legacy-mod」零重复上传，改动的「旧笔记2.md」保留冲突副本
+  const filesBeforeUnlock = files.size;
+  await plainA.unlockCurrentVault(migratePass);
+  // 只有改动了的「旧笔记2.md」需要上传 1 个密文版本，其余全部直接对齐
+  assert.equal(
+    files.size,
+    filesBeforeUnlock + 1,
+    "相同明文内容迁移对齐不应因随机 IV 重复上传",
+  );
+  await plainB.sync("full");
+  assert.equal(
+    plainA.data.get("旧笔记2.md").toString(),
+    plainB.data.get("旧笔记2.md").toString(),
+  );
+  assert([...plainB.data.keys()].some((k) => k.includes("旧笔记2.sync-conflict-")));
+
+  // 7. 云端仓库管理统计与彻底删除应完整清除 bve1- / bve3- / bvs2-enc-
+  a.unlink();
+  b.unlink();
+  plainA.unlink();
+  plainB.unlink();
+  const mgr = await device(null);
+  const managedEnc = (await mgr.getManagedVaults()).find(
+    (v) => v.id === encVaultId,
+  );
+  assert(managedEnc && managedEnc.encrypted && managedEnc.versions > 3);
+  await mgr.manageCloudVault(managedEnc, "trash");
+  const encInTrash = (await mgr.getManagedVaults()).find(
+    (v) => v.id === encVaultId,
+  );
+  await mgr.manageCloudVault(encInTrash, "purge", encVaultId.slice(0, 8));
+  assert(
+    ![...files.keys()].some(
+      (p) =>
+        p.startsWith("/apps/笔记/bve1-" + encVaultId + "-") ||
+        p.startsWith("/apps/笔记/bve3-" + encVaultId + "-") ||
+        p === "/apps/笔记/bvs2-enc-" + encVaultId + ".json",
+    ),
+  );
+  assert(files.has("/apps/笔记/bvs2-retired-" + encVaultId + ".json"));
+
+  console.log(
+    "PASS: end-to-end encryption (PBKDF2+HKDF+AES-256-GCM, blind HMAC keys, compression, wrong password rejection, pairing passphrase transfer, AAD tamper detection, conflicts, plain-to-encrypted seamless migration, cloud purge)",
+  );
+}
+
+async function testQuickAuth() {
+  const pcProfile = sharedStorage();
+  const phoneProfile = sharedStorage();
+  const pass = "QUICK-AUTH-PASS-2026-9999";
+
+  // 1. 电脑端仓库 1 完成百度授权并创建加密云端仓库
+  const pcVault1 = await device(null, {
+    profile: pcProfile,
+    withAddons: true,
+    trackMtime: true,
+  });
+  pcVault1.touchFile("快速授权测试.md", Buffer.from("跨设备免验证同步内容"));
+  await pcVault1.bindVault({
+    name: "快速授权仓库",
+    encrypt: true,
+    passphrase: pass,
+  });
+  const vid = pcVault1.binding.id;
+
+  // 2. 跨设备快速授权（附带百度登录凭证 + 端到端加密口令）
+  const bundle = await pcVault1.makePairing({
+    includeSession: true,
+    includePassphrase: true,
+  });
+  assert.equal(bundle.includedSession, true);
+  assert.equal(bundle.includedPassphrase, true);
+  assert.match(bundle.image, /^data:image\/gif;base64,/);
+
+  // 手机端仓库 1 扫码导入：零 /device/code 请求、零网页授权，直接列出云端仓库并解密同步
+  const phoneVault1 = await device(null, {
+    profile: phoneProfile,
+    skipLogin: true,
+    withAddons: true,
+  });
+  deviceCodeCalls = 0;
+  const importMsg = await phoneVault1.importPairing(bundle.link, bundle.code);
+  assert.equal(deviceCodeCalls, 0, "快速授权不应触发百度设备码网页授权");
+  assert.match(importMsg, /快速授权/);
+  assert(phoneVault1.session?.token);
+  assert(phoneVault1.directory.has(vid));
+  assert.equal(phoneVault1.getSavedPassphrase(vid), pass);
+  await phoneVault1.bindVault({ id: vid });
+  assert.equal(
+    phoneVault1.data.get("快速授权测试.md").toString(),
+    "跨设备免验证同步内容",
+  );
+
+  // 3. 同一台手机上再开第二个本地仓库 -> 直接「一键复用本机授权」，零扫码、零网页授权
+  const phoneVault2 = await device(null, {
+    profile: phoneProfile,
+    skipLogin: true,
+  });
+  const shared = phoneVault2.getSharedAuth();
+  assert(shared && shared.appName === "笔记" && shared.session.token);
+  deviceCodeCalls = 0;
+  const reuseMsg = await phoneVault2.reuseDeviceAuth();
+  assert.equal(deviceCodeCalls, 0);
+  assert.match(reuseMsg, /已复用本机百度授权/);
+  assert(phoneVault2.directory.has(vid));
+
+  // 4. 同设备多仓库续期协同：仓库 1 续期出新 token 后，仓库 2 过期时自动接管最新本机令牌，避免重复刷新互挤
+  nextAccessToken = "renewed-token-2";
+  tokenRefreshCalls = 0;
+  phoneVault1.session.expires = 0;
+  assert.equal(await phoneVault1.access(), "renewed-token-2");
+  assert.equal(tokenRefreshCalls, 1);
+
+  phoneVault2.session.expires = 0;
+  assert.equal(await phoneVault2.access(), "renewed-token-2");
+  assert.equal(
+    tokenRefreshCalls,
+    1,
+    "同设备另一仓库应自动复用刚续期的新令牌，不再重复发 refresh_token 请求",
+  );
+  nextAccessToken = "test";
+
+  // 5. 已绑定仓库清除授权后，也支持重新扫码快速授权秒恢复（同时校验账号一致性）
+  phoneVault1.forgetAccount();
+  assert.equal(phoneVault1.session, undefined);
+  assert.equal(phoneVault2.getSharedAuth(), null, "清除授权应同步清理本机共享授权");
+  const originalUk = uk;
+  uk = "9999999999";
+  await assert.rejects(
+    phoneVault1.importPairing(bundle.link, bundle.code),
+    /账号或应用/,
+  );
+  assert.equal(phoneVault1.session, undefined);
+  uk = originalUk;
+  await phoneVault1.importPairing(bundle.link, bundle.code);
+  assert(phoneVault1.session?.token);
+  await phoneVault1.sync("full");
+
+  pcVault1.unlink();
+  phoneVault1.unlink();
+  phoneVault2.unlink();
+  console.log(
+    "PASS: multi-device quick auth (session+passphrase QR sharing without browser OAuth, same-device one-click auth reuse, shared refresh_token coordination, account mismatch rejection, forget clears shared auth)",
   );
 }

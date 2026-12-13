@@ -3,6 +3,7 @@ import { CloudManager } from "./manager-view";
 import { readQR } from "./pairing";
 import { legacyId } from "./catalog";
 import { normalizeExcluded } from "./addon-files";
+import { generatePassphrase } from "./crypto";
 
 const defaultGroup = legacyId("我的笔记");
 
@@ -31,10 +32,130 @@ function statusFor(plugin, entry) {
         ? "当前仓库 · 自动同步"
         : "当前仓库 · 已暂停"
       : "云端",
+    entry.encrypted ? "端到端加密" : "",
     (entry.id === defaultGroup ? "旧版默认组 · 编号 " : "编号 ") +
       entry.id.slice(0, 8),
     time,
-  ].join(" · ");
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+async function copyText(text, successMsg) {
+  try {
+    await navigator.clipboard.writeText(text);
+    new Notice(successMsg);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+class PassphraseModal extends Modal {
+  constructor(plugin, mode) {
+    super(plugin.app);
+    this.plugin = plugin;
+    this.mode = mode;
+  }
+  onOpen() {
+    const { plugin, mode, contentEl: el } = this;
+    if (mode === "backup") {
+      this.setTitle("查看或备份加密口令");
+      const saved = plugin.getSavedPassphrase(plugin.binding?.id);
+      if (!saved) {
+        el.createEl("p", { text: "当前仓库尚未在本机保存加密口令。" });
+        button(new Setting(el), "关闭", () => this.close());
+        return;
+      }
+      el.createEl("p", {
+        text: "请妥善离线备份此口令。忘记口令将无法解密百度网盘中的密文内容。",
+      });
+      const row = new Setting(el).setName("端到端加密口令");
+      let visible = false;
+      row.addButton((b) =>
+        b.setButtonText("显示口令").onClick(() => {
+          visible = !visible;
+          row.setDesc(visible ? saved : "");
+          b.setButtonText(visible ? "隐藏口令" : "显示口令");
+        }),
+      );
+      button(row, "复制口令", async () => {
+        if (!(await copyText(saved, "已复制加密口令"))) {
+          row.setDesc(saved);
+        }
+      });
+      button(new Setting(el), "关闭", () => this.close());
+      return;
+    }
+
+    const isEnable = mode === "enable";
+    this.setTitle(isEnable ? "开启端到端加密" : "输入端到端加密口令");
+    let passphrase = isEnable ? generatePassphrase() : "";
+    let show = isEnable;
+
+    if (isEnable) {
+      el.createEl("p", {
+        text: "开启后，笔记内容、路径和插件设置将在本机使用 AES-256-GCM 压缩加密后上传到百度网盘。旧明文历史仍兼容读取，后续增量全部加密。请务必先复制备份口令，忘记口令将无法恢复云端密文。",
+      });
+    } else {
+      el.createEl("p", {
+        text: "当前云端仓库已开启端到端加密，请输入与原设备一致的加密口令以解锁同步。",
+      });
+    }
+
+    let field;
+    const inputRow = new Setting(el)
+      .setName("加密口令")
+      .setDesc(isEnable ? "可使用自动生成的高强度口令，或自定义 6 位以上口令" : "")
+      .addText((t) => {
+        field = t;
+        t.inputEl.type = show ? "text" : "password";
+        t.inputEl.autocomplete = "off";
+        t.inputEl.spellcheck = false;
+        t.setValue(passphrase).onChange((v) => (passphrase = v));
+      });
+    if (isEnable) {
+      inputRow.addButton((b) =>
+        b.setButtonText("随机生成").onClick(() => {
+          passphrase = generatePassphrase();
+          field.setValue(passphrase);
+        }),
+      );
+      inputRow.addButton((b) =>
+        b.setButtonText("复制").onClick(() => {
+          if (passphrase.trim()) copyText(passphrase.trim(), "已复制加密口令");
+        }),
+      );
+    } else {
+      inputRow.addButton((b) =>
+        b.setButtonText("显示").onClick(() => {
+          show = !show;
+          field.inputEl.type = show ? "text" : "password";
+          b.setButtonText(show ? "隐藏" : "显示");
+        }),
+      );
+    }
+
+    const actions = new Setting(el);
+    button(actions, "取消", () => this.close());
+    button(
+      actions,
+      isEnable ? "开启并加密同步" : "验证并同步",
+      () => {
+        if (plugin.busy) return new Notice("请等待当前操作完成");
+        if (passphrase.trim().length < 6) {
+          return new Notice("加密口令长度请至少 6 个字符");
+        }
+        this.close();
+        plugin.tab.run(() =>
+          isEnable
+            ? plugin.enableEncryption(passphrase)
+            : plugin.unlockCurrentVault(passphrase),
+        );
+      },
+      true,
+    );
+  }
 }
 
 class BindDialog extends Modal {
@@ -48,41 +169,116 @@ class BindDialog extends Modal {
     const local = plugin.app.vault.getName();
     this.setTitle(entry ? "连接已有云端仓库" : "新建独立云端仓库");
     let name = local,
-      group = "";
-    new Setting(el)
-      .setName("本地仓库")
-      .setDesc(local + " · " + plugin.app.vault.getFiles().length + " 个文件");
-    if (entry) {
+      group = "",
+      encrypt = !entry,
+      passphrase = entry
+        ? entry.encrypted
+          ? plugin.getSavedPassphrase(entry.id)
+          : ""
+        : generatePassphrase();
+
+    const render = () => {
+      el.empty();
       new Setting(el)
-        .setName(entry.name || "旧版仓库")
-        .setDesc("云端编号 " + entry.id);
-      if (entry.id === defaultGroup)
+        .setName("本地仓库")
+        .setDesc(local + " · " + plugin.app.vault.getFiles().length + " 个文件");
+      if (entry) {
+        new Setting(el)
+          .setName(entry.name || "旧版仓库")
+          .setDesc(
+            (entry.encrypted ? "端到端加密 · " : "") + "云端编号 " + entry.id,
+          );
+        if (entry.id === defaultGroup)
+          el.createEl("p", {
+            text: "这是旧版默认同步组，可能包含多个仓库的文件。若已分离笔记，请取消并选择对应的新编号。",
+          });
+        if (!entry.name)
+          input(el, "原同步组名称", group, (value) => (group = value));
+        if (entry.encrypted) {
+          input(
+            el,
+            "端到端加密口令",
+            passphrase,
+            (value) => (passphrase = value),
+            true,
+          );
+          el.createEl("p", {
+            text: passphrase
+              ? "已自动带入本机/配对保存的加密口令，连接前将自动核对口令正确性。"
+              : "此云端仓库已开启端到端加密，请输入与原设备相同的加密口令。",
+          });
+        }
         el.createEl("p", {
-          text: "这是旧版默认同步组，可能包含多个仓库的文件。若已分离笔记，请取消并选择对应的新编号。",
+          text: "只下载这个编号的内容。首次连接请使用空仓库。已混合的旧云端仓库请勿连接。绑定后修改和删除会双向同步。",
         });
-      if (!entry.name)
-        input(el, "原同步组名称", "", (value) => (group = value));
-      el.createEl("p", {
-        text: "只下载这个编号的内容。首次连接请使用空仓库。已混合的旧云端仓库请勿连接。绑定后修改和删除会双向同步。",
-      });
-    } else {
-      input(el, "云端名称", name, (v) => (name = v));
-      el.createEl("p", {
-        text: "将分配新编号并上传当前仓库支持的文件。同名仓库彼此独立。",
-      });
-    }
-    const row = new Setting(el);
-    button(row, "取消", () => this.close());
-    button(
-      row,
-      entry ? "绑定并开启同步" : "创建并开启同步",
-      () => {
-        if (plugin.busy) return new Notice("请等待当前操作完成");
-        this.close();
-        plugin.tab.run(() => plugin.bindVault({ id: entry?.id, name, group }));
-      },
-      true,
-    );
+      } else {
+        input(el, "云端名称", name, (v) => (name = v));
+        new Setting(el)
+          .setName("开启端到端加密（推荐）")
+          .setDesc(
+            "上传前在本机压缩并以 AES-256-GCM 加密笔记内容、文件名和插件设置，百度网盘侧无法看到明文。",
+          )
+          .addToggle((toggle) =>
+            toggle.setValue(encrypt).onChange((value) => {
+              encrypt = value;
+              if (encrypt && !passphrase) passphrase = generatePassphrase();
+              render();
+            }),
+          );
+        if (encrypt) {
+          let passField;
+          const passRow = new Setting(el)
+            .setName("加密口令")
+            .setDesc("请务必备份此口令；忘记后将无法解密云端数据")
+            .addText((field) => {
+              passField = field;
+              field.inputEl.autocomplete = "off";
+              field.inputEl.spellcheck = false;
+              field.setValue(passphrase).onChange((v) => (passphrase = v));
+            });
+          passRow.addButton((b) =>
+            b.setButtonText("随机生成").onClick(() => {
+              passphrase = generatePassphrase();
+              passField.setValue(passphrase);
+            }),
+          );
+          passRow.addButton((b) =>
+            b.setButtonText("复制").onClick(() => {
+              if (passphrase.trim())
+                copyText(passphrase.trim(), "已复制加密口令");
+            }),
+          );
+        }
+        el.createEl("p", {
+          text: "将分配新编号并上传当前仓库支持的文件。同名仓库彼此独立。",
+        });
+      }
+      const row = new Setting(el);
+      button(row, "取消", () => this.close());
+      button(
+        row,
+        entry ? "绑定并开启同步" : "创建并开启同步",
+        () => {
+          if (plugin.busy) return new Notice("请等待当前操作完成");
+          if ((!entry && encrypt) || entry?.encrypted) {
+            if (passphrase.trim().length < 6)
+              return new Notice("请输入至少 6 位端到端加密口令");
+          }
+          this.close();
+          plugin.tab.run(() =>
+            plugin.bindVault({
+              id: entry?.id,
+              name,
+              group,
+              encrypt: !entry && encrypt,
+              passphrase,
+            }),
+          );
+        },
+        true,
+      );
+    };
+    render();
   }
 }
 
@@ -113,10 +309,18 @@ class ShowPairing extends Modal {
     this.bundle = bundle;
   }
   onOpen() {
-    this.setTitle("配对新设备或其他仓库");
+    this.setTitle(
+      this.bundle.includedSession ? "多设备快速授权" : "配对新设备或其他仓库",
+    );
     const el = this.contentEl;
+    const parts = ["应用配置"];
+    if (this.bundle.includedSession) parts.push("百度登录凭证（目标设备免网页验证）");
+    if (this.bundle.includedPassphrase) parts.push("当前仓库端到端加密口令");
     el.createEl("p", {
-      text: "请在目标仓库启用插件后扫码，或复制加密链接。配对信息含应用密钥，不含登录令牌。请在 10 分钟内完成导入。",
+      text:
+        "请在目标仓库启用插件后扫码，或复制加密链接。本次加密分享包含：" +
+        parts.join("、") +
+        "（均经 AES-256-GCM 加密）。请在 10 分钟内完成导入。",
     });
     el.createEl("img", {
       attr: {
@@ -168,17 +372,17 @@ export class ReceivePairing extends Modal {
     this.value = value;
   }
   onOpen() {
-    this.setTitle("导入加密配对");
+    this.setTitle("导入快速授权或配对码");
     const { plugin, contentEl: el } = this;
     el.createEl("p", {
       text:
         "目标仓库：" +
         plugin.app.vault.getName() +
-        "。仅导入自己生成的配置，随后需前往百度独立授权。",
+        "。仅导入自己设备生成的加密分享。若含百度登录凭证，导入后将直接完成授权并读取云端仓库，无需跳转网页验证。",
     });
     let field,
       code = "";
-    new Setting(el).setName("配对链接").addTextArea((t) => {
+    new Setting(el).setName("快速授权链接").addTextArea((t) => {
       field = t;
       t.setValue(this.value)
         .setPlaceholder("粘贴加密链接或选择二维码图片")
@@ -202,18 +406,28 @@ export class ReceivePairing extends Modal {
     button(new Setting(el).setName("拍照或从相册导入"), "选择二维码", () =>
       file.click(),
     );
-    input(el, "配对密钥", "", (v) => (code = v), true);
+    input(el, "16 位配对密钥", "", (v) => (code = v), true);
     const row = new Setting(el);
     button(row, "取消", () => this.close());
     button(
       row,
-      "导入并申请设备码",
+      "导入并授权",
       async () => {
         if (plugin.busy) return new Notice("请等待当前操作完成");
         const ok = await plugin.tab.run(() =>
           plugin.importPairing(this.value, code),
         );
         if (!ok) return;
+        // 若快速授权码携带了百度登录凭证，已直接完成授权并拉取云端仓库列表
+        if (plugin.session?.token) {
+          this.close();
+          new Notice(
+            plugin.binding
+              ? "已完成百度快速授权，可直接继续同步"
+              : "已完成百度快速授权，请在设置中选择或新建云端仓库",
+          );
+          return;
+        }
         this.setTitle("百度授权");
         el.empty();
         el.createEl("p", { text: plugin.message });
@@ -322,14 +536,33 @@ export class NetdiskSettingsTab extends PluginSettingTab {
       attr: { role: "status" },
     });
     if (!p.session?.token) {
-      if (!binding && !p.legacyGroup)
-        button(
-          new Setting(el).setName("已有授权设备"),
-          "扫码或粘贴链接",
-          () => new ReceivePairing(p).open(),
+      const sharedAuth = p.getSharedAuth();
+      if (sharedAuth) {
+        action(
+          new Setting(el)
+            .setName("本机已有百度授权")
+            .setDesc(
+              sharedAuth.label +
+                " · " +
+                sharedAuth.appName +
+                "（同设备其他仓库无需再次验证）",
+            ),
+          "一键复用本机授权",
+          () => p.reuseDeviceAuth(),
           true,
         );
-      heading("百度网盘授权");
+      }
+      button(
+        new Setting(el)
+          .setName("从已有授权设备快速导入")
+          .setDesc(
+            "扫描或粘贴另一台设备生成的快速授权码，免网页登录即可读取云端仓库。",
+          ),
+        "扫码或粘贴快速授权",
+        () => new ReceivePairing(p).open(),
+        !sharedAuth,
+      );
+      heading("手动配置与百度网页授权");
       el.createEl("p", {
         text: "密钥和令牌在本机明文保存。云端版本含原始内容，绑定后会同步新增、修改和删除。",
       });
@@ -418,10 +651,45 @@ export class NetdiskSettingsTab extends PluginSettingTab {
               p.planPoll();
             }),
         );
+        const remoteEntry = p.directory.get(binding.id);
+        const isEncrypted = Boolean(remoteEntry?.encrypted);
+        const hasSavedPass = Boolean(p.getSavedPassphrase(binding.id));
+        if (isEncrypted) {
+          const encRow = new Setting(el)
+            .setName("端到端加密 · 已开启")
+            .setDesc(
+              hasSavedPass
+                ? "所有笔记内容、路径与插件设置均在本机压缩加密后上传。"
+                : "本机尚未保存此仓库的加密口令，请输入口令以解锁同步。",
+            );
+          if (hasSavedPass) {
+            button(encRow, "查看/备份口令", () =>
+              new PassphraseModal(p, "backup").open(),
+            );
+          }
+          button(
+            encRow,
+            hasSavedPass ? "重新输入口令" : "输入加密口令",
+            () => new PassphraseModal(p, "unlock").open(),
+            !hasSavedPass,
+          );
+        } else if (p.loadedDirectory) {
+          button(
+            new Setting(el)
+              .setName("端到端加密 · 未开启")
+              .setDesc(
+                "当前云端仓库以明文存储。可一键开启端到端加密，开启后将自动以密文重新上传并兼容读取旧版本。",
+              ),
+            "开启端到端加密",
+            () => new PassphraseModal(p, "enable").open(),
+          );
+        }
         new Setting(el)
           .setName("同步其他插件")
           .setDesc(
-            "同步其他第三方插件的版本、设置（data.json）和启停状态。本插件自身始终不同步。设置文件以明文保存在百度网盘，含敏感密钥的插件请加入排除列表。",
+            isEncrypted
+              ? "同步其他第三方插件的版本、设置（data.json）和启停状态（随端到端加密一起加密上传）。本插件自身始终不同步。"
+              : "同步其他第三方插件的版本、设置（data.json）和启停状态。本插件自身始终不同步。未开启端到端加密时设置文件以明文保存，含敏感密钥的插件请开启加密或加入排除列表。",
           )
           .addToggle((toggle) =>
             toggle.setValue(p.syncAddons).onChange((value) => {
@@ -496,14 +764,60 @@ export class NetdiskSettingsTab extends PluginSettingTab {
         el.createEl("p", {
           text: "每个本地仓库只连接一个云端仓库。请在其他本地仓库启用插件并分别连接。",
         });
-      heading("账号与设备");
+      heading("多设备快速授权与账号");
+      if (this.shareSession === undefined) {
+        this.shareSession = true;
+      }
+      new Setting(el)
+        .setName("附带百度登录凭证（免网页授权，推荐）")
+        .setDesc(
+          "开启后，其他设备扫码并输入配对密钥即可直接同步，无需逐个仓库打开百度网页验证。请仅在自己设备间使用。",
+        )
+        .addToggle((toggle) =>
+          toggle
+            .setValue(Boolean(this.shareSession))
+            .onChange((value) => (this.shareSession = value)),
+        );
+      const canSharePassphrase = Boolean(
+        binding &&
+          p.directory.get(binding.id)?.encrypted &&
+          p.getSavedPassphrase(binding.id),
+      );
+      if (this.sharePassphrase === undefined) {
+        this.sharePassphrase = canSharePassphrase;
+      }
+      if (canSharePassphrase) {
+        new Setting(el)
+          .setName("同时附带端到端加密口令")
+          .setDesc(
+            "开启后，快速授权码将一并加密传递当前仓库的端到端加密口令，目标设备免手输直接解锁。",
+          )
+          .addToggle((toggle) =>
+            toggle
+              .setValue(Boolean(this.sharePassphrase))
+              .onChange((value) => (this.sharePassphrase = value)),
+          );
+      }
       action(
-        new Setting(el).setName("复用应用配置"),
-        "生成配对码",
+        new Setting(el)
+          .setName("分享给新设备")
+          .setDesc("同设备其他仓库打开插件后可直接点击「一键复用本机授权」，无需扫码。"),
+        "生成快速授权码",
         async () => {
-          new ShowPairing(p, await p.makePairing()).open();
-          return "请在目标仓库完成配对";
+          const includeSession = Boolean(this.shareSession);
+          const includePassphrase = Boolean(
+            canSharePassphrase && this.sharePassphrase,
+          );
+          new ShowPairing(
+            p,
+            await p.makePairing({
+              includeSession,
+              includePassphrase,
+            }),
+          ).open();
+          return "请在目标设备或仓库完成导入";
         },
+        true,
       );
       action(new Setting(el).setName("授权过期时使用"), "重新授权", () =>
         p.start(),

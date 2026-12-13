@@ -2,10 +2,15 @@ import { md5 } from "js-md5";
 
 const marker = /^bvs1-([0-9a-f]{32})-([A-Za-z0-9_-]{1,128})\.json$/;
 const control = /^bvs2-(trash|retired)-([0-9a-f]{32})\.json$/;
+const encControl = /^bvs2-enc-([0-9a-f]{32})\.json$/;
 const revision =
   /^obs1-([0-9a-f]{32})-([0-9a-f]{32})-[0-9a-f]{32}-[0-9a-f]{32}\.bin$/;
 const addonRevision =
   /^bvs3-([0-9a-f]{32})-([0-9a-f]{32})-[0-9a-f]{32}-[0-9a-f]{32}\.bin$/;
+const encRevision =
+  /^bve1-([0-9a-f]{32})-([0-9a-f]{32})-[0-9a-f]{32}-[0-9a-f]{32}\.bin$/;
+const encAddon =
+  /^bve3-([0-9a-f]{32})-([0-9a-f]{32})-[0-9a-f]{32}-[0-9a-f]{32}\.bin$/;
 const encoder = new TextEncoder();
 
 export function base64url(bytes) {
@@ -54,28 +59,59 @@ export function controlName(kind, id) {
   return "bvs2-" + kind + "-" + id + ".json";
 }
 
-// Each vault publishes its own marker. Independent devices never replace a shared index.
+export function encControlName(id) {
+  if (!/^[0-9a-f]{32}$/.test(id)) throw new Error("无效的云端仓库加密标记");
+  return "bvs2-enc-" + id + ".json";
+}
+
+// 每个仓库发布各自标记，避免多设备互相覆盖共享索引
 export function addToCatalog(catalog, file) {
   if (file.isdir) return;
   const name = file.server_filename || file.path?.split("/").pop();
   if (typeof name !== "string" || /[\r\n]/.test(name)) return;
   const state = control.exec(name);
-  const descriptor = marker.exec(name);
-  const version = !descriptor && revision.exec(name);
-  const addon = !descriptor && !version && addonRevision.exec(name);
-  if (!descriptor && !version && !addon && !state) return;
-  const id = state ? state[2] : (descriptor || version || addon)[1];
+  const encMeta = !state && encControl.exec(name);
+  const descriptor = !state && !encMeta && marker.exec(name);
+  const version = !state && !encMeta && !descriptor && revision.exec(name);
+  const addon =
+    !state && !encMeta && !descriptor && !version && addonRevision.exec(name);
+  const encVer =
+    !state && !encMeta && !descriptor && !version && !addon && encRevision.exec(name);
+  const encAdd =
+    !state &&
+    !encMeta &&
+    !descriptor &&
+    !version &&
+    !addon &&
+    !encVer &&
+    encAddon.exec(name);
+  if (!descriptor && !version && !addon && !encVer && !encAdd && !state && !encMeta)
+    return;
+  const id = state
+    ? state[2]
+    : (encMeta || descriptor || version || addon || encVer || encAdd)[1];
   const kind = state
     ? state[1]
-    : descriptor
-      ? "marker"
-      : addon
-        ? "addon"
-        : "revision";
+    : encMeta
+      ? "enc"
+      : descriptor
+        ? "marker"
+        : addon
+          ? "addon"
+          : encVer
+            ? "encRevision"
+            : encAdd
+              ? "encAddon"
+              : "revision";
   const entry = catalog.get(id) || { id, name: "", updated: 0 };
   if (state) {
     entry.trashed = true;
     if (kind === "retired") entry.retired = true;
+  } else if (encMeta) {
+    entry.encrypted = true;
+    if (file.fs_id && /^\d+$/.test(String(file.fs_id))) {
+      entry.encFsId = String(file.fs_id);
+    }
   } else if (descriptor) {
     try {
       const decoded = new TextDecoder("utf-8", { fatal: true }).decode(
@@ -88,6 +124,7 @@ export function addToCatalog(catalog, file) {
       return;
     }
   } else {
+    if (encVer || encAdd) entry.encrypted = true;
     entry.updated = Math.max(entry.updated, Number(file.server_mtime) || 0);
   }
   catalog.set(id, entry);
