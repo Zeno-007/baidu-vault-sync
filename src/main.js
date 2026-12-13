@@ -167,8 +167,11 @@ module.exports = class VaultSync extends Plugin {
       (legacy && config.session?.token && config.group) ||
       undefined;
     this.directory = new Map();
+    this.approvedScope = config.approvedScope;
+    this.localId = config.localId || newVaultId();
+    this.deviceStorage = window.localStorage;
     this.auto = Boolean(
-      config.auto && this.session?.token && (this.binding || this.legacyGroup),
+      config.auto && this.session?.token && this.binding && !this.needsReview,
     );
     this.interval = [1500, 5000, 15000].includes(config.interval)
       ? config.interval
@@ -238,7 +241,7 @@ module.exports = class VaultSync extends Plugin {
       this.timer = window.setTimeout(() => this.runAuto("edit"), delay);
     };
     const rememberRemoval = (path, destination) => {
-      if (this.closed || !path || (!this.binding && !this.legacyGroup)) return;
+      if (this.closed || !path || !this.binding || this.needsReview) return;
       const scope = this.scope();
       const pending = (this.removals[scope] ||= {});
       for (const item of Object.values(pending)) {
@@ -389,6 +392,38 @@ module.exports = class VaultSync extends Plugin {
     if (!this.binding) return "";
     return bindingScope(this.binding);
   }
+  get needsReview() {
+    return Boolean(
+      this.legacyGroup || (this.binding && this.approvedScope !== this.scope()),
+    );
+  }
+
+  // Only opaque IDs are shared between vaults in the same Obsidian storage profile.
+  // Keep credentials and the approved destination in vault-specific storage.
+  claimKey(scope) {
+    return this.storageKey + ":owner:" + scope;
+  }
+  async claim(scope) {
+    const key = this.claimKey(scope);
+    const store = this.deviceStorage;
+    const reserve = () => {
+      if (this.closed) throw new Error("插件已关闭");
+      const owner = store.getItem(key);
+      if (owner && owner !== this.localId)
+        throw new Error(
+          "此云端编号已连接本机其他仓库。请先在原仓库解除绑定，或选择其他编号。",
+        );
+      if (!owner) store.setItem(key, this.localId);
+    };
+    const locks = window.navigator?.locks;
+    if (locks) await locks.request(key, reserve);
+    else reserve();
+  }
+  releaseClaim(scope) {
+    const key = this.claimKey(scope);
+    if (this.deviceStorage.getItem(key) === this.localId)
+      this.deviceStorage.removeItem(key);
+  }
   persist() {
     const {
       appName,
@@ -412,6 +447,8 @@ module.exports = class VaultSync extends Plugin {
         session: session?.token ? session : null,
         auto,
         interval: this.interval,
+        localId: this.localId,
+        approvedScope: this.approvedScope,
       }),
     );
   }
@@ -440,6 +477,7 @@ module.exports = class VaultSync extends Plugin {
     const scope = this.scope();
     this.resetSync();
     if (scope) {
+      this.releaseClaim(scope);
       delete this.removals[scope];
       this.saveRemovals();
     }
@@ -551,7 +589,7 @@ module.exports = class VaultSync extends Plugin {
   async refreshDirectory() {
     await this.ensureAccount();
     await this.list("/apps/" + this.appName, null, this.session.token);
-    return "发现 " + this.directory.size + " 个云端仓库";
+    return "发现 " + this.directory.size + " 个云端仓库，刷新列表不会下载笔记";
   }
   async publishMarker(id, name) {
     const marker = markerFile(id, name);
@@ -562,27 +600,86 @@ module.exports = class VaultSync extends Plugin {
     );
     addToCatalog(this.directory, { server_filename: marker.path });
   }
+  async approveBinding(binding, auto, checkLocal) {
+    const scope = bindingScope(binding);
+    const original = this.binding;
+    const previousScope = this.approvedScope;
+    checkLocal();
+    await this.claim(scope);
+    try {
+      if (this.closed || this.binding !== original)
+        throw new Error("绑定状态已变化，请重新核对");
+      checkLocal();
+      this.resetSync();
+      this.binding = binding;
+      this.approvedScope = scope;
+      this.auto = auto;
+      this.persist();
+    } catch (error) {
+      if (this.binding === binding) {
+        this.binding = original;
+        this.auto = false;
+        this.approvedScope = previousScope;
+      }
+      if (this.approvedScope !== scope || this.scope() !== scope)
+        this.releaseClaim(scope);
+      throw error;
+    }
+  }
+  async confirmBinding() {
+    if (!this.needsReview) throw new Error("无需重复确认");
+    await this.refreshDirectory();
+    if (!this.binding || !this.directory.has(this.binding.id))
+      throw new Error("未找到原云端编号，请核对绑定");
+    const scope = this.scope();
+    if (
+      Object.keys(this.history).some(
+        (key) => key !== scope && Object.keys(this.history[key]).length,
+      )
+    )
+      throw new Error("此本地仓库有多个同步记录，请先在新仓库中分离笔记");
+    await this.approveBinding(this.binding, false, () => {
+      if (
+        !Object.keys(this.history[scope] || {}).length &&
+        this.app.vault.getFiles().some((f) => allowed(f.path))
+      )
+        throw new Error(
+          "本地已有文件且缺少原同步记录，不能直接合并。请从空仓库连接",
+        );
+    });
+    return "已确认绑定，仍暂停同步。请核对后选择立即同步或开启自动同步";
+  }
   async bindVault({ id, name, group }) {
     if (this.binding || this.legacyGroup) throw new Error("请先解除原仓库绑定");
     await this.refreshDirectory();
-    const user = this.profile;
-    if (id) {
+    const existing = Boolean(id);
+    if (existing) {
       const item = this.directory.get(id);
       if (!item) throw new Error("找不到该云端仓库，请刷新后重试");
       if (!item.name && legacyId(group) !== id)
         throw new Error("原同步组名称与仓库编号不符");
       name = item.name || vaultName(group);
-      if (!item.name) await this.publishMarker(id, name);
     } else {
       name = vaultName(name);
       id = newVaultId();
-      await this.publishMarker(id, name);
     }
-    if (this.closed) throw new Error("插件已关闭");
-    this.resetSync();
-    this.binding = { id, name, owner: user.key };
-    this.auto = true;
-    this.persist();
+    const binding = { id, name, owner: this.profile.key };
+    const scope = bindingScope(binding);
+    await this.approveBinding(binding, true, () => {
+      if (!this.ready) throw new Error("仓库尚未加载完成，请稍后再试");
+      if (this.binding || this.legacyGroup)
+        throw new Error("请先解除原仓库绑定");
+      if (!this.app.vault.getFiles().some((f) => allowed(f.path))) return;
+      if (existing && this.approvedScope !== scope)
+        throw new Error(
+          "本地已有笔记，请用空仓库连接。独立上传请选择「新建云端仓库」",
+        );
+      if (!existing && (this.approvedScope || Object.keys(this.history).length))
+        throw new Error(
+          "本地有过同步记录，请将核对后的文件复制到新本地仓库再上传",
+        );
+    });
+    // Reconcile publishes a missing marker only after the binding is durable.
     return this.sync();
   }
   async makePairing() {
@@ -629,11 +726,22 @@ module.exports = class VaultSync extends Plugin {
           .map((file) => file.fs_id)
           .join(",");
       for (const file of files) {
+        if (
+          file.isdir ||
+          (file.server_filename &&
+            file.path &&
+            file.path !== dir + "/" + file.server_filename)
+        )
+          continue;
         addToCatalog(directory, file);
         if (!prefix) continue;
         newest = Math.max(newest, Number(file.server_mtime) || 0);
-        const name = file.server_filename || file.path.split("/").pop();
-        if (!name.startsWith(prefix)) continue;
+        const name = file.server_filename || file.path?.split("/").pop();
+        if (
+          !name?.startsWith(prefix) ||
+          (file.path && file.path !== dir + "/" + name)
+        )
+          continue;
         const match =
           /^([a-f0-9]{32})-([a-f0-9]{32})-([a-f0-9]{32})\.bin$/.exec(
             name.slice(prefix.length),
@@ -688,6 +796,10 @@ module.exports = class VaultSync extends Plugin {
     }
   }
   async reconcile(mode, edits) {
+    if (this.needsReview)
+      throw new Error(
+        "已暂停旧绑定。请先在仓库管理中核对云端编号，已混入其他笔记时请勿继续",
+      );
     await this.ensureAccount();
     if (!this.binding || !/^[a-f0-9]{32}$/.test(this.binding.id))
       throw new Error("请先在仓库管理中选择或新建云端仓库");
@@ -696,6 +808,12 @@ module.exports = class VaultSync extends Plugin {
     const dir = "/apps/" + this.appName;
     const prefix = "obs1-" + this.binding.id + "-";
     const scope = this.scope();
+    if (this.deviceStorage.getItem(this.claimKey(scope)) !== this.localId) {
+      this.resetSync();
+      this.approvedScope = undefined;
+      this.persist();
+      throw new Error("本机绑定已变化，同步已暂停，请重新核对云端编号");
+    }
     const pending = (this.removals[scope] ||= {});
     const state = (this.history[scope] ||= {});
     const cached =

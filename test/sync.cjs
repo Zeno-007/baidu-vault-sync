@@ -116,9 +116,17 @@ global.window = {
   setInterval: () => 0,
 };
 global.document = { hidden: false };
+function sharedStorage() {
+  const entries = new Map();
+  return {
+    getItem: (key) => entries.get(key) ?? null,
+    setItem: (key, value) => entries.set(key, value),
+    removeItem: (key) => entries.delete(key),
+  };
+}
 async function device(group = "test", options = {}) {
   const storage = options.storage || new Map();
-  const data = new Map(),
+  const data = options.data || new Map(),
     p = new Sync();
   const file = (path) => ({
     path,
@@ -166,7 +174,9 @@ async function device(group = "test", options = {}) {
       this.events.on(event, fn);
     },
     registerInterval() {},
-    addCommand() {},
+    addCommand(command) {
+      this.manualSync = command.callback;
+    },
     addSettingTab() {},
     history: {},
     appName: "笔记",
@@ -175,6 +185,7 @@ async function device(group = "test", options = {}) {
     saveData: async () => {},
     data,
   });
+  window.localStorage = options.profile || sharedStorage();
   await p.onload();
   if (options.skipLogin) return p;
   p.appName = "笔记";
@@ -184,8 +195,108 @@ async function device(group = "test", options = {}) {
   await p.connect();
   p.session.expires = 0;
   assert.equal(await p.access(), "test");
-  if (group) p.binding = { id: md5(group), name: group, owner: p.profile.key };
+  if (group) {
+    p.binding = { id: md5(group), name: group, owner: p.profile.key };
+    p.approvedScope = p.scope();
+    await p.claim(p.scope());
+  }
   return p;
+}
+async function testIsolation() {
+  const pc = sharedStorage(),
+    mobile = sharedStorage();
+  const a = await device(null, { profile: pc });
+  const b = await device(null, { profile: pc });
+  const left = await device(null, { profile: mobile });
+  const right = await device(null, { profile: mobile });
+  a.data.set("A.md", Buffer.from("first"));
+  b.data.set("B.md", Buffer.from("second"));
+  await a.bindVault({ name: "同名" });
+  const id = a.binding.id;
+  await left.bindVault({ id });
+  const before = requests.length;
+  await assert.rejects(b.bindVault({ id }), /空仓库/);
+  await assert.rejects(right.bindVault({ id }), /本机其他仓库/);
+  assert.equal(right.binding, null);
+  assert.equal(b.binding, null);
+  assert(
+    requests
+      .slice(before)
+      .every((method) => ["uinfo", "list"].includes(method)),
+  );
+  await b.bindVault({ name: "同名" });
+  await right.bindVault({ id: b.binding.id });
+  a.data.set("shared.md", Buffer.from("a"));
+  b.data.set("shared.md", Buffer.from("b"));
+  await a.manualSync();
+  await b.manualSync();
+  await left.refreshDirectory();
+  await left.manualSync();
+  await right.manualSync();
+  assert.deepEqual(left.data, a.data);
+  assert.deepEqual(right.data, b.data);
+  await b.app.vault.trash(b.app.vault.getAbstractFileByPath("shared.md"));
+  await b.manualSync();
+  await left.runAuto("poll");
+  await right.runAuto("poll");
+  assert.deepEqual(left.data, a.data);
+  assert.deepEqual(right.data, b.data);
+  assert.equal(left.trash.size, 0);
+  left.auto = false;
+  left.persist();
+  left.onunload();
+  const restored = await device(null, {
+    storage: left.storage,
+    profile: mobile,
+    skipLogin: true,
+    data: left.data,
+    history: left.history,
+  });
+  await restored.manualSync();
+  assert.match(restored.message, /上传 0，下载 0/);
+  assert.deepEqual(restored.data, a.data);
+  restored.unlink();
+  const count = files.size;
+  await assert.rejects(restored.bindVault({ id: b.binding.id }), /空仓库/);
+  await assert.rejects(restored.bindVault({ name: "wrong" }), /同步记录/);
+  assert.equal(files.size, count);
+  await restored.bindVault({ id });
+  assert.deepEqual(restored.data, a.data);
+
+  // 0.5.0 saved auto=true even for a shared destination. Never run on upgrade.
+  const old = JSON.parse(a.storage.get(a.storageKey));
+  delete old.localId;
+  delete old.approvedScope;
+  const profile = sharedStorage();
+  const upgrade = () =>
+    device(null, {
+      profile,
+      storage: new Map([[a.storageKey, JSON.stringify(old)]]),
+      skipLogin: true,
+      history: structuredClone(a.history),
+      data: new Map(a.data),
+    });
+  const mark = requests.length;
+  const one = await upgrade(),
+    two = await upgrade();
+  assert(!one.auto && one.needsReview);
+  await one.manualSync();
+  await two.runAuto("resume");
+  assert.match(one.message, /旧绑定/);
+  assert.equal(requests.length, mark);
+  await one.refreshDirectory();
+  await assert.rejects(one.sync(), /旧绑定/);
+  await one.confirmBinding();
+  await assert.rejects(two.confirmBinding(), /本机其他仓库/);
+  two.unlink();
+  await one.manualSync();
+  assert.match(one.message, /上传 0，下载 0/);
+  profile.removeItem(one.claimKey(one.scope()));
+  await assert.rejects(one.sync(), /本机绑定/);
+  assert(one.needsReview && !one.auto);
+  console.log(
+    "PASS: two PC vaults and two mobile vaults, manual and auto sync, deletion, restart, rebind, duplicate and upgrade safeguards",
+  );
 }
 async function testVaultManagement() {
   const first = await device(null);
@@ -304,22 +415,27 @@ async function testVaultManagement() {
   migrate.saveData = async () => {
     throw new Error("模拟磁盘写入失败");
   };
-  await assert.rejects(migrate.sync(), /磁盘写入失败/);
+  await assert.rejects(migrate.sync(), /旧绑定/);
+  await assert.rejects(migrate.confirmBinding(), /磁盘写入失败/);
   assert.equal(migrate.binding, null);
   assert.equal(migrate.legacyGroup, oldGroup);
   assert.equal(files.size, priorSize);
   migrate.saveData = writeHistory;
+  await migrate.confirmBinding();
+  assert.equal(migrate.auto, false);
   await migrate.sync();
   assert.equal(migrate.binding.id, legacyPrefix);
   assert.equal(files.size, priorSize + 1);
   assert.deepEqual(migrate.history[migrate.scope()], oldHistory[oldScope]);
   assert(!migrate.history[oldScope]);
   const reopen = await device(null, {
+    profile: migrate.deviceStorage,
     storage,
     history: oldHistory,
     skipLogin: true,
   });
   assert.equal(reopen.binding.id, legacyPrefix);
+  assert.equal(reopen.needsReview, false);
   await reopen.refreshDirectory();
   assert.equal(reopen.directory.get(legacyPrefix).name, oldGroup);
   await oldClient.bindVault({ id: legacyPrefix });
@@ -588,6 +704,7 @@ async function testVaultManagement() {
   console.log("PASS: deleted during first upload");
 
   await testVaultManagement();
+  await testIsolation();
   const latA = await device("timing"),
     latB = await device("timing");
   await latA.sync();

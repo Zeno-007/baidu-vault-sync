@@ -1,5 +1,8 @@
 import { Modal, Notice, PluginSettingTab, Setting } from "obsidian";
 import { readQR } from "./pairing";
+import { legacyId } from "./catalog";
+
+const defaultGroup = legacyId("我的笔记");
 
 function button(row, label, run, primary = false) {
   row.addButton((control) => {
@@ -26,7 +29,8 @@ function statusFor(plugin, entry) {
         ? "当前仓库 · 自动同步"
         : "当前仓库 · 已暂停"
       : "云端",
-    "编号 " + entry.id.slice(0, 8),
+    (entry.id === defaultGroup ? "旧版默认组 · 编号 " : "编号 ") +
+      entry.id.slice(0, 8),
     time,
   ].join(" · ");
 }
@@ -50,10 +54,14 @@ class BindDialog extends Modal {
       new Setting(el)
         .setName(entry.name || "旧版仓库")
         .setDesc("云端编号 " + entry.id);
+      if (entry.id === defaultGroup)
+        el.createEl("p", {
+          text: "这是旧版默认同步组，可能包含多个仓库的文件。若已分离笔记，请取消并选择对应的新编号。",
+        });
       if (!entry.name)
         input(el, "原同步组名称", "", (value) => (group = value));
       el.createEl("p", {
-        text: "将合并两边支持的文件。之后在一端删除的文件会移入另一端的仓库回收站。请确认选对仓库。",
+        text: "只下载这个编号的内容。首次连接请使用空仓库。已混合的旧云端仓库请勿连接。绑定后修改和删除会双向同步。",
       });
     } else {
       input(el, "云端名称", name, (v) => (name = v));
@@ -264,6 +272,7 @@ export class NetdiskSettingsTab extends PluginSettingTab {
     const p = this.plugin;
     return JSON.stringify([
       p.binding,
+      p.needsReview,
       p.profile?.key,
       p.auto,
       p.loadedDirectory,
@@ -292,7 +301,13 @@ export class NetdiskSettingsTab extends PluginSettingTab {
       : p.legacyGroup
         ? "旧同步组 · " + p.legacyGroup
         : "尚未绑定";
-    new Setting(el).setName(local).setDesc(summary);
+    new Setting(el)
+      .setName(local)
+      .setDesc(
+        binding
+          ? (p.needsReview ? "待核对 · " : "仅同步 · ") + summary
+          : summary,
+      );
     this.status = el.createEl("p", {
       text: p.message || (p.auto ? "已开启自动同步" : "等待操作"),
       attr: { role: "status" },
@@ -341,7 +356,27 @@ export class NetdiskSettingsTab extends PluginSettingTab {
         .setName(p.profile?.label || "百度账号")
         .setDesc(p.appName);
       action(account, "刷新仓库", () => p.refreshDirectory());
-      if (binding || p.legacyGroup) {
+      if (p.needsReview) {
+        const review = new Setting(el)
+          .setName("旧绑定已暂停")
+          .setDesc(
+            "多个仓库可能共用了旧编号。若已混入其他仓库的笔记，请保持暂停，先备份并分离文件。",
+          );
+        if (binding)
+          button(review, "核对原绑定", () =>
+            new Confirm(
+              p,
+              "确认原绑定",
+              local +
+                " ↔ " +
+                binding.name +
+                " · " +
+                binding.id +
+                "。仅当两端都只包含这个仓库的笔记时确认。确认后仍保持暂停。",
+              () => p.confirmBinding(),
+            ).open(),
+          );
+      } else if (binding) {
         const current = new Setting(el).setName(
           p.auto ? "自动同步已开启" : "自动同步已暂停",
         );
@@ -378,6 +413,10 @@ export class NetdiskSettingsTab extends PluginSettingTab {
           true,
         );
       }
+      if (!binding && !p.legacyGroup && p.directory.size)
+        el.createEl("p", {
+          text: "首次连接已有编号需要空仓库。有笔记的独立仓库请新建云端仓库。",
+        });
       if (!p.directory.size)
         el.createEl("p", {
           text: p.loadedDirectory

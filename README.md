@@ -2,14 +2,14 @@
 
 用同一个百度账号管理多个独立仓库。每个本地仓库连接一个云端仓库，打开后自动同步笔记和附件。支持通过二维码或加密链接复用应用配置。设置界面为中文。
 
-**绑定前请确认目标仓库。** 连接会合并两端支持的文件，之后删除也会同步。建议先在空白测试库验证。网盘版本包含原始路径和内容，未做端到端加密。
+**升级至 0.5.1 后，旧绑定会暂停，需要核对一次。** 如果已经混入其他仓库的文件，请勿恢复旧绑定或直接删除混入的文件。删除会随同步传到其他设备。网盘版本包含原始路径和内容，未做端到端加密。
 
 ## 第一次连接
 
 1. 在[百度网盘开放平台](https://pan.baidu.com/union/console/applist)创建有文件读写权限的软件应用。每位用户使用自己的应用，个人自用可选择「个人使用」。
 2. 进入 Obsidian 的第三方插件设置，启用 **Baidu Vault Sync**，填写应用名称、AppKey 和 SecretKey。点击「生成设备码」，在百度页面输入设备码，回到插件点击「已授权，读取仓库」。
 3. 在已有笔记的首台设备上，选择「新建云端仓库」，确认云端名称和本地仓库后点「创建并开启同步」。每次新建都会产生独立编号，即使同名也不会自动合并。
-4. 在其他设备打开对应的本地仓库，使用同一个百度应用和账号授权。在列表中核对名称和编号，选择「连接」→「绑定并开启同步」。新设备建议从空仓库开始。
+4. 在其他设备为每个云端编号分别打开一个空的本地仓库，使用同一个百度应用和账号授权。在列表中核对名称和编号，选择「连接」→「绑定并开启同步」。首次连接已有编号时，如果本地有可同步的文件，插件会阻止合并。
 5. 其他独立仓库也需首次启用插件并分别绑定。已绑定的仓库在打开时自动同步。插件不能操作未打开的独立仓库，手机应用挂起时同步可能中断。
 
 ## 扫码配对
@@ -20,9 +20,12 @@
 
 ## 升级和解绑
 
+- 从 0.5.0 或更早版本升级时，旧绑定的手动和自动同步均暂停。若本地和云端内容均正确，请在「仓库管理」点「核对原绑定」，确认后再选择「立即同步」或「开启自动同步」。已经分配了独立编号的新版绑定无需重复核对。
+- 同一个 Obsidian 本地存储环境中，同一百度账号和应用的同一个云端编号只能被一个本地仓库占用。换库前先在原仓库解除绑定。此检查依赖设备本地存储，无法检测不同存储环境或其他设备的绑定。
+
 - 从 0.4.1 更新时保留插件目录和 `data.json`。首次成功核对百度身份后，已有授权和同步组会迁移到新绑定，沿用原云端编号及版本记录。第一次同步会登记旧同步组名称。未登记的旧版本在列表中显示为「旧版仓库」，连接时需填写原同步组名称。
-- 若多个本地仓库此前共用了同一个同步组，它们原本就在同一条版本历史中。升级不会自动拆分历史。需要独立存储时，请先备份并核对本地内容，再解绑并创建新的云端仓库。
-- 「解除绑定」暂停同步并保留文件、历史版本和百度授权。「清除本机授权」清除当前仓库的本机密钥和令牌，并保留原绑定。更换百度账号前先解绑，再清除本机授权。绑定或配对的账号不一致时，插件会暂停同步。
+- 若多个本地仓库此前共用了同一个同步组，它们原本就在同一条版本历史中。升级不会自动拆分历史。请在所有设备上暂停同步，备份各端文件，核对各端独有的改动。将分好的笔记和附件分别复制到全新的本地仓库，不要复制 `.obsidian`。在每个新仓库分别选「新建云端仓库」，核对编号各不相同。其他设备分别用空仓库连接对应新编号。保留原始备份和旧云端版本直至确认完整。
+- 「解除绑定」暂停同步并保留文件、历史版本和百度授权。带有旧同步记录和文件的本地仓库不能直接改投新编号，可重新连接上次已核对的编号。「清除本机授权」清除当前仓库的本机密钥和令牌，并保留原绑定。更换百度账号前先解绑，再清除本机授权。绑定或配对的账号不一致时，插件会暂停同步。
 - 点击「刷新仓库」可获取最新目录和各仓库的最近更新时间。云端更新时间表示最近的版本记录。插件只显示当前本地仓库的同步状态。
 - 手动安装时使用同一 GitHub Release 中的 `main.js` 和 `manifest.json`，放入 `.obsidian/plugins/baidu-vault-sync/`。最低支持 Obsidian 1.8.7。
 
@@ -40,17 +43,17 @@
 
 设备码、授权和续期请求发送到 `openapi.baidu.com`。账号身份核对、目录、版本上传和下载请求使用 `pan.baidu.com`、百度返回的 PCS 上传服务器及百度下载链接。应用凭证用于百度 OAuth。同步文件及路径通过 HTTPS 发往用户授权的百度网盘。插件没有开发者中转服务器或遥测服务。
 
-应用密钥和令牌保存在当前设备的 Obsidian 仓库本地存储中，未额外加密。同步状态记录保存在插件的 `data.json` 中。请勿把本地配置、密钥或带令牌的完整网址放入公开仓库或问题报告。可点击「清除本机授权」移除本机凭证，并在百度账号授权管理中撤销授权。
+应用密钥和令牌保存在当前设备的 Obsidian 仓库本地存储中，未额外加密。同一存储环境中的仓库仅共享用于防止重复绑定的随机标识和绑定摘要。同步状态记录保存在插件的 `data.json` 中。请勿把本地配置、密钥或带令牌的完整网址放入公开仓库或问题报告。可点击「清除本机授权」移除本机凭证，并在百度账号授权管理中撤销授权。
 
 ## English
 
-Connect each local vault to an independent cloud vault under one Baidu Netdisk account and application. Choose a cloud vault by its name and ID. Only open vaults with the plugin enabled can sync. The settings UI is in Chinese. An encrypted QR code can transfer application credentials to another device, which still needs its own Baidu authorization. Keep the QR and the pairing key separate. Test with a separate vault first. Deletions propagate to the other vaults' local trash. Resolve divergent edits using the local conflict copies.
+Connect each local vault to an independent cloud vault under one Baidu Netdisk account and application. Use a separate empty local vault for each existing cloud ID. Upgrading to 0.5.1 pauses legacy bindings for review. If multiple vaults already share a history, keep sync paused, back up all devices, and separate verified copies into fresh vaults with distinct new cloud IDs. Only open vaults with the plugin enabled can sync. The settings UI is in Chinese. An encrypted QR code can transfer application credentials to another device, which still needs its own Baidu authorization. Keep the QR and the pairing key separate. Test with a separate vault first. Deletions propagate to the other vaults' local trash. Resolve divergent edits using the local conflict copies.
 
 This free integration requires a Baidu account and developer application. It connects directly to Baidu OAuth and Netdisk services. File contents and paths are uploaded over HTTPS without end-to-end encryption. Credentials are stored in device-local Obsidian storage without additional encryption. There is no developer relay or telemetry. Version files accumulate in your Netdisk quota.
 
 ## Build and verification
 
-Use Node.js 22 or later. Run `npm ci`, then `npm test` to build the browser bundle and exercise it with simulated Obsidian vaults and a mock Baidu API. The tests cover incremental checks, conflicting edits, deletion, moves, multipart transfer retries authorization, same-name vault isolation, migration retries and encrypted pairing. Real-device and live Baidu testing of this release is pending.
+Use Node.js 22 or later. Run `npm ci`, then `npm test` to build the browser bundle and exercise it with simulated Obsidian vaults and a mock Baidu API. The tests cover incremental checks, conflicting edits, deletion, moves, multipart transfer retries, authorization, same-name vault isolation, migration retries and encrypted pairing. Real-device and live Baidu testing of this release is pending.
 
 ## License
 
