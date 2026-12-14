@@ -43,6 +43,7 @@ async function inventory(plugin, verifyAccount = false) {
       (record) =>
         record.kind === "marker" ||
         record.kind === "enc" ||
+        record.kind === "merge" ||
         isVersionKind(record.kind),
     );
     const entry = plugin.directory.get(id);
@@ -149,7 +150,9 @@ export async function manageVault(
   const paths = locked.records
     .filter((r) => r.kind !== "retired")
     .sort(
-      (a, b) => Number(isVersionKind(b.kind)) - Number(isVersionKind(a.kind)),
+      (a, b) =>
+        Number(isVersionKind(b.kind) || b.kind === "merge") -
+        Number(isVersionKind(a.kind) || a.kind === "merge"),
     )
     .map((r) => r.path);
   for (let start = 0; start < paths.length; start += batchSize) {

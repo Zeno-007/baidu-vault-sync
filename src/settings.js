@@ -1,5 +1,6 @@
 import { Modal, Notice, PluginSettingTab, Setting } from "obsidian";
 import { CloudManager } from "./manager-view";
+import { ConflictMergeModal } from "./conflict-view";
 import { readQR } from "./pairing";
 import { legacyId } from "./catalog";
 import { normalizeExcluded } from "./addon-files";
@@ -492,6 +493,8 @@ export class NetdiskSettingsTab extends PluginSettingTab {
       p.profile?.key,
       p.auto,
       p.syncAddons,
+      p.conflictMode,
+      p.pendingConflicts?.size || 0,
       p.hasLocalSyncHistory(),
       p.loadedDirectory,
       Array.from(p.directory.values()),
@@ -625,6 +628,18 @@ export class NetdiskSettingsTab extends PluginSettingTab {
             ).open(),
           );
       } else if (binding) {
+        if (p.pendingConflicts?.size) {
+          button(
+            new Setting(el)
+              .setName("待解决的文本冲突（" + p.pendingConflicts.size + " 个）")
+              .setDesc(
+                "检测到同一行重叠修改；非重叠修改已自动合并。点击下方按钮逐块对比并一键解决。",
+              ),
+            "可视化对比合并",
+            () => new ConflictMergeModal(p).open(),
+            true,
+          );
+        }
         const current = new Setting(el).setName(
           p.auto ? "自动同步已开启" : "自动同步已暂停",
         );
@@ -651,6 +666,21 @@ export class NetdiskSettingsTab extends PluginSettingTab {
               p.planPoll();
             }),
         );
+        new Setting(el)
+          .setName("文本冲突处理方式")
+          .setDesc(
+            "不同行/段落的并发编辑均会自动三路合并；仅在同一行发生重叠修改时按此方式处理。",
+          )
+          .addDropdown((menu) =>
+            menu
+              .addOption("modal", "自动合并 + 弹窗可视化解决（推荐）")
+              .addOption("inline", "自动合并 + 行内标记（<<<<<<<）")
+              .setValue(p.conflictMode || "modal")
+              .onChange((value) => {
+                p.conflictMode = value === "inline" ? "inline" : "modal";
+                p.persist();
+              }),
+          );
         const remoteEntry = p.directory.get(binding.id);
         const isEncrypted = Boolean(remoteEntry?.encrypted);
         const hasSavedPass = Boolean(p.getSavedPassphrase(binding.id));

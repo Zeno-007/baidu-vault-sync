@@ -1,12 +1,14 @@
 import { Plugin, requestUrl, Notice } from "obsidian";
 import { md5 } from "js-md5";
 import { NetdiskSettingsTab, ReceivePairing } from "./settings";
+import { ConflictMergeModal } from "./conflict-view";
 import {
   addToCatalog,
   encControlName,
   identity,
   legacyId,
   markerFile,
+  mergeEdgeName,
   newVaultId,
   vaultName,
 } from "./catalog";
@@ -21,6 +23,11 @@ import {
   validatePassphrase,
 } from "./crypto";
 import { AdaptivePool, chunkArray } from "./transfer";
+import {
+  applyEditorPatches,
+  findCommonAncestor,
+  threeWayMergeText,
+} from "./merge";
 
 const oauth = "https://openapi.baidu.com/oauth/2.0";
 const xpan = "https://pan.baidu.com/rest/2.0/xpan/file";
@@ -114,8 +121,11 @@ function allowed(path) {
       .every((part) => part && !/^[.]|[\\:*?"<>|\x00-\x1f]|[. ]$/.test(part))
   );
 }
-function editorHasPendingText(workspace, file, bytes) {
-  if (file.extension.toLowerCase() !== "md") return false;
+function isMergeableTextPath(path) {
+  return /\.(md|txt|base)$/i.test(path);
+}
+function findPendingMarkdownView(workspace, file, bytes) {
+  if (file.extension.toLowerCase() !== "md") return null;
   const leaves = workspace.getLeavesOfType?.("markdown") || [];
   for (const { view } of leaves) {
     if (
@@ -125,9 +135,12 @@ function editorHasPendingText(workspace, file, bytes) {
     )
       continue;
     const disk = new TextDecoder().decode(bytes).replace(/\r\n/g, "\n");
-    if (view.editor.getValue().replace(/\r\n/g, "\n") !== disk) return true;
+    if (view.editor.getValue().replace(/\r\n/g, "\n") !== disk) return view;
   }
-  return false;
+  return null;
+}
+function editorHasPendingText(workspace, file, bytes) {
+  return Boolean(findPendingMarkdownView(workspace, file, bytes));
 }
 function packet(path, parent, bytes) {
   return join(encode(parent + "\n" + path + "\n"), bytes);
@@ -151,8 +164,23 @@ function unpack(bytes, entry, key, options = {}) {
   }
   return { path, deleted, data: bytes.slice(end + 1) };
 }
-function orderNoteHeads(versions) {
+function orderNoteHeads(versions, keyMergeEdges) {
   const parents = new Set([...versions.values()].map((v) => v.parent));
+  if (keyMergeEdges) {
+    for (const [mergedId, absorbedSet] of keyMergeEdges) {
+      const target = versions.get(mergedId);
+      if (!target) continue;
+      for (const absorbedId of absorbedSet) {
+        if (absorbedId !== mergedId && versions.has(absorbedId)) {
+          parents.add(absorbedId);
+          target.mergedFrom ||= [];
+          if (!target.mergedFrom.includes(absorbedId)) {
+            target.mergedFrom.push(absorbedId);
+          }
+        }
+      }
+    }
+  }
   const heads = [...versions.values()].filter((v) => !parents.has(v.id));
   for (const head of heads) {
     let node = head;
@@ -204,6 +232,8 @@ module.exports = class VaultSync extends Plugin {
       : 1500;
     this.syncAddons = config.syncAddons !== false;
     this.excludedAddons = normalizeExcluded(config.excludedAddons);
+    this.conflictMode = config.conflictMode === "inline" ? "inline" : "modal";
+    this.pendingConflicts = new Map();
     this.passphrases =
       config.passphrases && typeof config.passphrases === "object"
         ? { ...config.passphrases }
@@ -354,6 +384,17 @@ module.exports = class VaultSync extends Plugin {
         new Notice(this.message);
       },
     });
+    this.addCommand({
+      id: "resolve-conflicts",
+      name: "解决同步冲突",
+      callback: () => {
+        if (!this.pendingConflicts.size) {
+          new Notice("当前没有待解决的文本同步冲突");
+          return;
+        }
+        new ConflictMergeModal(this).open();
+      },
+    });
   }
   onunload() {
     this.closed = true;
@@ -499,6 +540,7 @@ module.exports = class VaultSync extends Plugin {
         interval: this.interval,
         syncAddons: this.syncAddons,
         excludedAddons: this.excludedAddons,
+        conflictMode: this.conflictMode,
         passphrases: this.passphrases,
         defaultPassphrase: this.defaultPassphrase,
         localId: this.localId,
@@ -1218,6 +1260,131 @@ module.exports = class VaultSync extends Plugin {
     this.persist();
     return this.start();
   }
+  getPendingConflicts() {
+    return [...this.pendingConflicts.values()];
+  }
+  dismissPendingConflict(path) {
+    this.pendingConflicts.delete(path);
+  }
+  async publishMergeEdge(dir, key, absorbedId, mergedId, token, mergeEdges) {
+    if (!this.binding?.id || absorbedId === mergedId) return;
+    if (mergeEdges) {
+      let byMerged = mergeEdges.get(key);
+      if (!byMerged) {
+        byMerged = new Map();
+        mergeEdges.set(key, byMerged);
+      }
+      let absorbed = byMerged.get(mergedId);
+      if (!absorbed) {
+        absorbed = new Set();
+        byMerged.set(mergedId, absorbed);
+      }
+      if (absorbed.has(absorbedId)) return;
+      absorbed.add(absorbedId);
+    }
+    const edgeFile = mergeEdgeName(this.binding.id, key, absorbedId, mergedId);
+    await this.upload(
+      dir + "/" + edgeFile,
+      encode(JSON.stringify({ v: 1 })),
+      token,
+    );
+  }
+  async resolveConflict(path, finalText) {
+    const conflict = this.pendingConflicts.get(path);
+    if (!conflict) throw new Error("未找到该冲突记录，请刷新后再试");
+    await this.ensureAccount();
+    if (!this.binding) throw new Error("当前尚未绑定云端仓库");
+    const token = this.session.token;
+    const vault = this.app.vault;
+    const dir = "/apps/" + this.appName;
+    const scope = this.scope();
+    const state = (this.history[scope] ||= {});
+    const remote = this.directory.get(this.binding.id);
+    if (remote?.trashed) {
+      throw new Error("云端仓库已移入回收站或已删除，无法提交合并结果");
+    }
+    const cryptoCtx = await this.ensureVaultCrypto(
+      this.binding.id,
+      remote,
+      token,
+      undefined,
+      Boolean(this.binding.encrypted),
+    );
+    const encrypted = Boolean(cryptoCtx);
+    const notePrefix = (encrypted ? "bve1-" : "obs1-") + this.binding.id + "-";
+    const bytes = encode(finalText);
+    const hash = md5(bytes);
+
+    // 写入合并后的最终文本到本地原文件
+    const existing = vault.getAbstractFileByPath(path);
+    if (!existing) {
+      await this.create(path, bytes);
+    } else if (existing.extension.toLowerCase() === "md") {
+      await vault.process(existing, () => finalText);
+    } else {
+      await vault.modifyBinary(existing, toArrayBuffer(bytes));
+    }
+
+    const parent = conflict.winnerId;
+    const plainBytes = packet(path, parent, bytes);
+    const wireBytes = encrypted
+      ? await cryptoCtx.seal({
+          kind: "note",
+          key: conflict.key,
+          parent,
+          plaintext: plainBytes,
+          compressHint: path,
+        })
+      : plainBytes;
+    const mergedId = md5(wireBytes);
+    await this.upload(
+      dir + "/" + notePrefix + conflict.key + "-" + parent + "-" + mergedId + ".bin",
+      wireBytes,
+      token,
+    );
+    const cacheEdges = this.cache?.mergeEdges || new Map();
+    await this.publishMergeEdge(
+      dir,
+      conflict.key,
+      conflict.otherId,
+      mergedId,
+      token,
+      cacheEdges,
+    );
+    const targetGroups = encrypted ? this.cache?.encGroups : this.cache?.groups;
+    if (targetGroups) {
+      if (!targetGroups.has(conflict.key)) targetGroups.set(conflict.key, new Map());
+      targetGroups.get(conflict.key).set(mergedId, {
+        id: mergedId,
+        parent,
+        mergedFrom: [conflict.otherId],
+      });
+    }
+    const latestFile = vault.getAbstractFileByPath(path);
+    const prevSeen = new Set(state[conflict.key]?.seen || []);
+    prevSeen.add(conflict.otherId);
+    state[conflict.key] = {
+      id: mergedId,
+      path,
+      hash,
+      encrypted,
+      statMtime: latestFile?.stat?.mtime,
+      statSize: latestFile?.stat?.size,
+      seen: [...prevSeen],
+    };
+    this.markHistoryDirty();
+    await this.flushHistory(true);
+
+    // 合并并同步完成后自动将冲突副本移入回收站
+    if (conflict.conflictFile) {
+      const conflictObj = vault.getAbstractFileByPath(conflict.conflictFile);
+      if (conflictObj) {
+        await vault.trash(conflictObj, false).catch(() => {});
+      }
+    }
+    this.pendingConflicts.delete(path);
+    return "已合并并同步：" + path;
+  }
   async list(dir, prefix, token, previous, collect) {
     const directory = previous ? this.directory : new Map();
     const groups = previous?.groups || new Map();
@@ -1226,12 +1393,14 @@ module.exports = class VaultSync extends Plugin {
     const addonPrefix = vaultId ? "bvs3-" + vaultId : null;
     const encPrefix = vaultId ? "bve1-" + vaultId : null;
     const encAddonPrefix = vaultId ? "bve3-" + vaultId : null;
+    const mergePrefix = vaultId ? "bvm1-" + vaultId : null;
     const addonGroups = previous?.addonGroups || new Map();
     const addonChanged = new Set();
     const encGroups = previous?.encGroups || new Map();
     const encChanged = new Set();
     const encAddonGroups = previous?.encAddonGroups || new Map();
     const encAddonChanged = new Set();
+    const mergeEdges = previous?.mergeEdges || new Map();
     const pageSize = previous ? 32 : 500;
     let newest = previous?.newest || 0;
     let recent;
@@ -1268,6 +1437,20 @@ module.exports = class VaultSync extends Plugin {
         if (record && collect) collect(record, file);
         if (!prefix) continue;
         newest = Math.max(newest, Number(file.server_mtime) || 0);
+        if (mergePrefix && name.startsWith(mergePrefix)) {
+          const mm =
+            /^([a-f0-9]{32})-([a-f0-9]{32})-([a-f0-9]{32})\.json$/.exec(
+              name.slice(mergePrefix.length),
+            );
+          if (mm) {
+            const [, key, absorbedId, mergedId] = mm;
+            if (!mergeEdges.has(key)) mergeEdges.set(key, new Map());
+            const byMerged = mergeEdges.get(key);
+            if (!byMerged.has(mergedId)) byMerged.set(mergedId, new Set());
+            byMerged.get(mergedId).add(absorbedId);
+          }
+          continue;
+        }
         let targetGroups = null;
         let targetChanged = null;
         let matchedPrefix = null;
@@ -1326,6 +1509,7 @@ module.exports = class VaultSync extends Plugin {
       encChanged,
       encAddonGroups,
       encAddonChanged,
+      mergeEdges,
       newest,
       recent,
       started: previous?.started ?? Date.now(),
@@ -1483,7 +1667,9 @@ module.exports = class VaultSync extends Plugin {
     let sent = 0,
       received = 0,
       conflicts = 0,
+      mergedCount = 0,
       skipped = 0;
+    const edgesOf = (key) => listing.mergeEdges.get(key) || null;
     const keys = new Set();
     const active = this.app.workspace.getActiveFile?.();
     if (active && allowed(active.path)) {
@@ -1543,7 +1729,7 @@ module.exports = class VaultSync extends Plugin {
         // 进一步快速短路：本地未变、云端无新分支、无待删除记录时零开销直接跳过
         const removal = pending[key];
         if (!removal && versions.size) {
-          const quickHeads = orderNoteHeads(versions);
+          const quickHeads = orderNoteHeads(versions, edgesOf(key));
           const seenSet = new Set(effectiveBase.seen || []);
           const hasUnseenConflict = quickHeads
             .slice(1)
@@ -1650,7 +1836,7 @@ module.exports = class VaultSync extends Plugin {
 
       // 收集本轮可能需要从云端下载的版本 fsId，供批量 filemetas 预取
       if (versions.size) {
-        const preHeads = orderNoteHeads(versions);
+        const preHeads = orderNoteHeads(versions, edgesOf(key));
         const seenSet = new Set(effectiveBase?.seen || []);
         for (let i = 0; i < preHeads.length; i++) {
           const h = preHeads[i];
@@ -1741,7 +1927,7 @@ module.exports = class VaultSync extends Plugin {
     const deferredUploadTasks = [];
     for (const item of items) {
       if (!item.deferCompareBeforeUpload) continue;
-      const heads = orderNoteHeads(item.versions);
+      const heads = orderNoteHeads(item.versions, edgesOf(item.key));
       if (!heads.length) continue;
       const remoteWinner = await fetchVersion(item, heads[0]);
       const remoteHash = remoteWinner.deleted ? null : md5(remoteWinner.data);
@@ -1830,42 +2016,209 @@ module.exports = class VaultSync extends Plugin {
       await this.uploadPool.map(deleteTasks, runUploadTask, () => this.closed);
     }
 
-    // ---------- 阶段 E：有序安全落盘、冲突副本保留与本地状态对齐 ----------
+    // ---------- 阶段 E：三路自动合并、编辑器无感融合、冲突可视化登记与安全落盘 ----------
+    const utf8Decoder = new TextDecoder("utf-8", {
+      fatal: true,
+      ignoreBOM: true,
+    });
+    let addedPendingConflict = false;
+    const uploadMergedNote = async (item, parentId, mergedBytes, absorbedId) => {
+      const plainBytes = packet(item.path, parentId, mergedBytes);
+      const wireBytes = encrypted
+        ? await cryptoCtx.seal({
+            kind: "note",
+            key: item.key,
+            parent: parentId,
+            plaintext: plainBytes,
+            compressHint: item.path,
+          })
+        : plainBytes;
+      const mergedId = md5(wireBytes);
+      if (!item.versions.has(mergedId)) {
+        await this.upload(
+          dir +
+            "/" +
+            notePrefix +
+            item.key +
+            "-" +
+            parentId +
+            "-" +
+            mergedId +
+            ".bin",
+          wireBytes,
+          token,
+        );
+        item.versions.set(mergedId, {
+          id: mergedId,
+          parent: parentId,
+          mergedFrom: [absorbedId],
+        });
+        noteGroups.set(item.key, item.versions);
+        const entry = this.directory.get(this.binding.id);
+        if (entry) entry.updated = Math.floor(Date.now() / 1000);
+        sent++;
+      }
+      await this.publishMergeEdge(
+        dir,
+        item.key,
+        absorbedId,
+        mergedId,
+        token,
+        listing.mergeEdges,
+      );
+      return item.versions.get(mergedId);
+    };
+
     for (const item of items) {
       if (this.closed) throw new Error("同步已停止");
       if (item.skipAfterDeleteCheck) continue;
       const { key, file, versions, removal, deleting } = item;
-      const heads = orderNoteHeads(versions);
+      const heads = orderNoteHeads(versions, edgesOf(key));
       if (!heads.length) continue;
       const current = state[key];
-      const winner = heads[0];
+      let winner = heads[0];
       const seen = new Set(current?.seen || []);
-      const incoming = await fetchVersion(item, winner);
+      let incoming = await fetchVersion(item, winner);
       if (file && file.path !== incoming.path)
         throw new Error("同步期间路径变化，请重试");
+
+      if (heads.length === 1 && this.pendingConflicts.has(incoming.path)) {
+        this.pendingConflicts.delete(incoming.path);
+      }
 
       for (const other of heads.slice(1)) {
         if (seen.has(other.id)) continue;
         const copy = await fetchVersion(item, other);
         if (
           !copy.deleted &&
+          !incoming.deleted &&
+          md5(copy.data) === md5(incoming.data)
+        ) {
+          // 双端内容完全一致（例如加密随机 IV 产生的等值分支），发一条合并边直接收敛
+          await this.publishMergeEdge(
+            dir,
+            key,
+            other.id,
+            winner.id,
+            token,
+            listing.mergeEdges,
+          );
+          seen.add(other.id);
+          continue;
+        }
+        if (
+          !copy.deleted &&
           (incoming.deleted || md5(copy.data) !== md5(incoming.data))
         ) {
-          const target = copy.path.replace(
-            /(\.[^.]+)$/,
-            ".sync-conflict-" + other.id.slice(0, 12) + "$1",
-          );
-          const existing = vault.getAbstractFileByPath(target);
-          if (!existing) await this.create(target, copy.data);
-          else if (md5(await vault.readBinary(existing)) !== md5(copy.data))
-            throw new Error("冲突副本已编辑，请先改名");
-          conflicts++;
+          let handledByMerge = false;
+          if (!incoming.deleted && isMergeableTextPath(incoming.path)) {
+            let baseText = "";
+            let leftText = null;
+            let rightText = null;
+            try {
+              leftText = utf8Decoder.decode(incoming.data);
+              rightText = utf8Decoder.decode(copy.data);
+              const lca = findCommonAncestor(versions, winner, other, root);
+              if (lca) {
+                const baseVer = await fetchVersion(item, lca);
+                if (!baseVer.deleted) {
+                  baseText = utf8Decoder.decode(baseVer.data);
+                }
+              }
+            } catch {
+              leftText = null;
+              rightText = null;
+            }
+            if (leftText !== null && rightText !== null) {
+              const mergeRes = threeWayMergeText(
+                baseText,
+                leftText,
+                rightText,
+                {
+                  leftLabel: "主版本 (" + winner.id.slice(0, 8) + ")",
+                  rightLabel: "并行版本 (" + other.id.slice(0, 8) + ")",
+                },
+              );
+              if (mergeRes.ok) {
+                // 第 1 层：非重叠改动全自动无感三路合并，零冲突副本
+                const mergedBytes = encode(mergeRes.merged);
+                winner = await uploadMergedNote(
+                  item,
+                  winner.id,
+                  mergedBytes,
+                  other.id,
+                );
+                incoming = {
+                  path: incoming.path,
+                  deleted: false,
+                  data: mergedBytes,
+                };
+                mergedCount++;
+                handledByMerge = true;
+              } else if (this.conflictMode === "inline") {
+                // 第 3 层可选模式：行内写入 <<<<<<< / ======= / >>>>>>> 标记并收敛版本图
+                const markedBytes = encode(mergeRes.merged);
+                winner = await uploadMergedNote(
+                  item,
+                  winner.id,
+                  markedBytes,
+                  other.id,
+                );
+                incoming = {
+                  path: incoming.path,
+                  deleted: false,
+                  data: markedBytes,
+                };
+                conflicts++;
+                handledByMerge = true;
+              } else {
+                // 第 3 层默认模式：落盘安全兜底副本 + 登记可视化对比合并弹窗条目
+                const target = copy.path.replace(
+                  /(\.[^.]+)$/,
+                  ".sync-conflict-" + other.id.slice(0, 12) + "$1",
+                );
+                const existing = vault.getAbstractFileByPath(target);
+                if (!existing) await this.create(target, copy.data);
+                else if (md5(await vault.readBinary(existing)) !== md5(copy.data))
+                  throw new Error("冲突副本已编辑，请先改名");
+                this.pendingConflicts.set(incoming.path, {
+                  path: incoming.path,
+                  key,
+                  winnerId: winner.id,
+                  otherId: other.id,
+                  baseText,
+                  leftText,
+                  rightText,
+                  chunks: mergeRes.chunks,
+                  conflictCount: mergeRes.conflictCount,
+                  eol: mergeRes.eol,
+                  conflictFile: target,
+                  encrypted,
+                });
+                addedPendingConflict = true;
+                conflicts++;
+                handledByMerge = true;
+              }
+            }
+          }
+          if (!handledByMerge) {
+            const target = copy.path.replace(
+              /(\.[^.]+)$/,
+              ".sync-conflict-" + other.id.slice(0, 12) + "$1",
+            );
+            const existing = vault.getAbstractFileByPath(target);
+            if (!existing) await this.create(target, copy.data);
+            else if (md5(await vault.readBinary(existing)) !== md5(copy.data))
+              throw new Error("冲突副本已编辑，请先改名");
+            conflicts++;
+          }
         }
         seen.add(other.id);
       }
 
       const nextHash = incoming.deleted ? null : md5(incoming.data);
       let wroteFile = false;
+      let fusedInEditor = false;
       if (nextHash !== item.hash) {
         if (this.closed) throw new Error("同步已停止");
         if (!file) {
@@ -1884,13 +2237,49 @@ module.exports = class VaultSync extends Plugin {
             skipped++;
             continue;
           }
-          // Obsidian 编辑器中可能存在尚未落盘的输入缓冲
-          if (editorHasPendingText(this.app.workspace, file, item.local)) {
-            this.dirty.set(md5(item.path), item.path);
-            continue;
-          }
-          if (incoming.deleted) {
+          // 第 2 层：若活动编辑器存在未落盘输入，尝试三路合并并以最小行补丁无感缝合（不跳光标）
+          const pendingView = findPendingMarkdownView(
+            this.app.workspace,
+            file,
+            item.local,
+          );
+          if (pendingView) {
+            let fused = false;
+            if (!incoming.deleted) {
+              try {
+                const diskBase = utf8Decoder.decode(item.local);
+                const editorText = pendingView.editor.getValue();
+                const remoteText = utf8Decoder.decode(incoming.data);
+                const liveMerge = threeWayMergeText(
+                  diskBase,
+                  editorText,
+                  remoteText,
+                );
+                if (
+                  liveMerge.ok &&
+                  applyEditorPatches(
+                    pendingView.editor,
+                    editorText,
+                    liveMerge.merged,
+                  )
+                ) {
+                  fused = true;
+                  fusedInEditor = true;
+                  mergedCount++;
+                  // 标记脏路径，等编辑器落盘后直接以 winner.id 为父节点单线上传融合结果
+                  this.dirty.set(md5(item.path), item.path);
+                }
+              } catch {
+                fused = false;
+              }
+            }
+            if (!fused) {
+              this.dirty.set(md5(item.path), item.path);
+              continue;
+            }
+          } else if (incoming.deleted) {
             await vault.trash(file, false);
+            wroteFile = true;
           } else if (file.extension.toLowerCase() === "md") {
             await vault.process(file, (text) => {
               if (
@@ -1899,15 +2288,13 @@ module.exports = class VaultSync extends Plugin {
               ) {
                 throw new Error("笔记正在编辑，稍后重试");
               }
-              return new TextDecoder("utf-8", {
-                fatal: true,
-                ignoreBOM: true,
-              }).decode(incoming.data);
+              return utf8Decoder.decode(incoming.data);
             });
+            wroteFile = true;
           } else {
             await vault.modifyBinary(file, toArrayBuffer(incoming.data));
+            wroteFile = true;
           }
-          wroteFile = true;
         }
         received++;
       }
@@ -1915,8 +2302,8 @@ module.exports = class VaultSync extends Plugin {
       const latestFile = incoming.deleted
         ? null
         : vault.getAbstractFileByPath(incoming.path) || file;
-      const latestMtime = latestFile?.stat?.mtime;
-      const latestSize = latestFile?.stat?.size;
+      const latestMtime = fusedInEditor ? undefined : latestFile?.stat?.mtime;
+      const latestSize = fusedInEditor ? undefined : latestFile?.stat?.size;
       if (
         !current?.path ||
         current.id !== winner.id ||
@@ -1924,6 +2311,7 @@ module.exports = class VaultSync extends Plugin {
         current.encrypted !== encrypted ||
         seen.size !== (current.seen?.length || 0) ||
         wroteFile ||
+        fusedInEditor ||
         (latestMtime !== undefined && current.statMtime !== latestMtime)
       ) {
         state[key] = {
@@ -2033,6 +2421,7 @@ module.exports = class VaultSync extends Plugin {
       scope,
       addonGroups: encrypted ? listing.encAddonGroups : listing.addonGroups,
       addonChanged: encrypted ? listing.encAddonChanged : listing.addonChanged,
+      mergeEdges: listing.mergeEdges,
       legacyAddonGroups: encrypted ? listing.addonGroups : null,
       cryptoCtx,
       scanLocal: scanLocalAddons,
@@ -2051,6 +2440,7 @@ module.exports = class VaultSync extends Plugin {
       addonGroups: listing.addonGroups,
       encGroups: listing.encGroups,
       encAddonGroups: listing.encAddonGroups,
+      mergeEdges: listing.mergeEdges,
       newest: listing.newest,
       recent: listing.recent,
       started: listing.started,
@@ -2060,10 +2450,11 @@ module.exports = class VaultSync extends Plugin {
         addonResult.received ||
         addonResult.removed ||
         addonResult.conflicts ||
+        addonResult.merged ||
         addonResult.skipped,
     );
     this.hadActivity = Boolean(
-      sent || received || conflicts || skipped || addonActivity,
+      sent || received || conflicts || mergedCount || skipped || addonActivity,
     );
     let summary =
       "上传 " +
@@ -2074,14 +2465,23 @@ module.exports = class VaultSync extends Plugin {
       conflicts +
       "，跳过 " +
       skipped;
+    if (mergedCount) {
+      summary += "，自动合并 " + mergedCount;
+    }
     if (addonActivity) {
       const parts = [];
       if (addonResult.sent) parts.push("上传 " + addonResult.sent);
       if (addonResult.received) parts.push("更新 " + addonResult.received);
+      if (addonResult.merged) parts.push("自动合并 " + addonResult.merged);
       if (addonResult.removed) parts.push("卸载 " + addonResult.removed);
       if (addonResult.conflicts) parts.push("配置冲突 " + addonResult.conflicts);
       if (addonResult.skipped) parts.push("跳过 " + addonResult.skipped);
       summary += "；插件：" + parts.join("，");
+    }
+    if (addedPendingConflict && !this.closed) {
+      new Notice(
+        "检测到同行重叠冲突，请在插件设置或命令面板运行「解决同步冲突」进行可视化合并",
+      );
     }
     if (addonResult.needRestart.length) {
       summary += "（部分插件需重启生效）";

@@ -482,7 +482,9 @@ async function device(group = "test", options = {}) {
     },
     registerInterval() {},
     addCommand(command) {
-      this.manualSync = command.callback;
+      if (command.id === "sync") this.manualSync = command.callback;
+      this.commands ||= {};
+      this.commands[command.id] = command.callback;
     },
     addSettingTab() {},
     history: {},
@@ -1193,6 +1195,7 @@ async function testVaultManagement() {
   await testPerformanceOptimization();
   await testEndToEndEncryption();
   await testQuickAuth();
+  await testThreeWayMergeAndConflicts();
   const d = await device("独立");
   await d.sync();
   assert.equal(d.data.size, 0);
@@ -1978,5 +1981,284 @@ async function testQuickAuth() {
   phoneVault2.unlink();
   console.log(
     "PASS: multi-device quick auth (session+passphrase QR sharing without browser OAuth, same-device one-click auth reuse, shared refresh_token coordination, account mismatch rejection, forget clears shared auth)",
+  );
+}
+
+function createMockEditor(initialText) {
+  let lines = initialText.replace(/\r\n/g, "\n").split("\n");
+  const patchLog = [];
+  return {
+    patchLog,
+    getValue: () => lines.join("\n"),
+    replaceRange(text, from, to) {
+      patchLog.push({ text, from, to });
+      const head = (lines[from.line] || "").slice(0, from.ch);
+      const tail = (lines[to.line] || "").slice(to.ch);
+      const inserted = (head + text + tail).split("\n");
+      lines.splice(from.line, to.line - from.line + 1, ...inserted);
+    },
+  };
+}
+
+async function testThreeWayMergeAndConflicts() {
+  // 1. 第 1 层：三台设备同时编辑同一笔记的不同段落 -> 自动三路合并，0 冲突副本，离线第三端直接收敛
+  const a = await device(null, { withAddons: true, trackMtime: true });
+  const b = await device(null, { withAddons: true, trackMtime: true });
+  const c = await device(null, { withAddons: true, trackMtime: true });
+  const notePath = "计划/周报.md";
+  const baseDoc = [
+    "# 周报",
+    "周一：需求梳理",
+    "周二：架构设计",
+    "周三：核心编码",
+    "周四：联调测试",
+    "周五：总结发布",
+  ].join("\n");
+  a.touchFile(notePath, Buffer.from(baseDoc));
+  await a.addonEnv.installPlugin("dataview", {
+    version: "1.0.0",
+    dataJson: { theme: "default", fontSize: 14, nested: { a: 1, b: 2 } },
+    enabled: true,
+  });
+  await a.bindVault({ name: "三路合并测试库" });
+  const vid = a.binding.id;
+  await b.bindVault({ id: vid });
+  await c.bindVault({ id: vid });
+
+  // A 改开头第 2 行，B 改末尾第 6 行（完全不重叠）
+  a.touchFile(
+    notePath,
+    Buffer.from(baseDoc.replace("周一：需求梳理", "周一：完成需求评审与拆解")),
+  );
+  b.touchFile(
+    notePath,
+    Buffer.from(baseDoc.replace("周五：总结发布", "周五：完成压测并正式上线")),
+  );
+  await a.sync("full");
+  const mergeSummary = await b.sync("full");
+  assert.match(mergeSummary, /自动合并 1/);
+  await a.sync("full");
+  const expectedMerged = [
+    "# 周报",
+    "周一：完成需求评审与拆解",
+    "周二：架构设计",
+    "周三：核心编码",
+    "周四：联调测试",
+    "周五：完成压测并正式上线",
+  ].join("\n");
+  assert.equal(a.data.get(notePath).toString(), expectedMerged);
+  assert.equal(b.data.get(notePath).toString(), expectedMerged);
+  assert(![...a.data.keys()].some((k) => k.includes(".sync-conflict-")));
+  assert(![...b.data.keys()].some((k) => k.includes(".sync-conflict-")));
+  assert.equal(a.getPendingConflicts().length, 0);
+  assert.equal(b.getPendingConflicts().length, 0);
+
+  // 离线已久的第三台设备 C 上线同步 -> 识别 bvm1- 合并边，直接拿到合并后版本且 0 冲突、不二次上传
+  const cloudCountBeforeC = files.size;
+  await c.sync("full");
+  assert.equal(c.data.get(notePath).toString(), expectedMerged);
+  assert(![...c.data.keys()].some((k) => k.includes(".sync-conflict-")));
+  assert.equal(files.size, cloudCountBeforeC);
+
+  // 2. 插件设置 data.json 键级三路自动合并（A 改 theme 和 nested.a，B 改 fontSize 和 nested.b）
+  await a.addonEnv.adapter.write(
+    ".obsidian/plugins/dataview/data.json",
+    JSON.stringify({ theme: "dark", fontSize: 14, nested: { a: 10, b: 2 } }),
+  );
+  await b.addonEnv.adapter.write(
+    ".obsidian/plugins/dataview/data.json",
+    JSON.stringify({ theme: "default", fontSize: 18, nested: { a: 1, b: 20 } }),
+  );
+  await a.sync("full");
+  await b.sync("full");
+  await a.sync("full");
+  await c.sync("full");
+  const expectedJson = { theme: "dark", fontSize: 18, nested: { a: 10, b: 20 } };
+  for (const d of [a, b, c]) {
+    assert.deepEqual(
+      JSON.parse(
+        d.addonEnv.fsMap.get(".obsidian/plugins/dataview/data.json").toString(),
+      ),
+      expectedJson,
+    );
+    assert(
+      ![...d.addonEnv.fsMap.keys()].some((p) =>
+        p.includes("data.sync-conflict-"),
+      ),
+    );
+  }
+
+  // 3. 第 2 层：编辑器正在打字（未落盘）时收到对端对不同段落的修改 -> 增量局部补丁无感缝合，不覆盖输入
+  const livePath = "实时编辑.md";
+  const liveBase = "第一行标题\n第二行内容\n第三行内容\n第四行内容\n第五行结尾";
+  a.touchFile(livePath, Buffer.from(liveBase));
+  await a.sync("full");
+  await b.sync("full");
+  a.auto = b.auto = true;
+
+  // A 端编辑器在第五行继续敲字（尚未落盘，磁盘仍为 liveBase）
+  const mockEditor = createMockEditor(
+    "第一行标题\n第二行内容\n第三行内容\n第四行内容\n第五行结尾-正在输入中",
+  );
+  a.app.workspace.getLeavesOfType = () => [
+    { view: { file: { path: livePath }, editor: mockEditor } },
+  ];
+
+  // B 端修改第一行标题并上传
+  b.touchFile(
+    livePath,
+    Buffer.from("第一行新标题\n第二行内容\n第三行内容\n第四行内容\n第五行结尾"),
+  );
+  await b.sync("full");
+
+  // A 端前台同步拉取 B 端改动：只对第 0 行做精准 replaceRange，不触碰第 4 行未保存输入
+  await a.runAuto("poll");
+  assert.equal(mockEditor.patchLog.length, 1, "应仅发送 1 个精准行级补丁");
+  assert.equal(mockEditor.patchLog[0].from.line, 0);
+  assert.equal(mockEditor.patchLog[0].to.line, 0);
+  assert.equal(
+    mockEditor.getValue(),
+    "第一行新标题\n第二行内容\n第三行内容\n第四行内容\n第五行结尾-正在输入中",
+  );
+
+  // 模拟 Obsidian 随后将融合后的编辑器文本落盘，A 端上传 -> B 端直接单线收到完整文本，零冲突
+  a.touchFile(livePath, Buffer.from(mockEditor.getValue()));
+  a.app.workspace.getLeavesOfType = () => [];
+  await a.sync("full");
+  await b.sync("full");
+  assert.equal(
+    b.data.get(livePath).toString(),
+    "第一行新标题\n第二行内容\n第三行内容\n第四行内容\n第五行结尾-正在输入中",
+  );
+  assert(![...a.data.keys()].some((k) => k.includes(".sync-conflict-")));
+  assert(![...b.data.keys()].some((k) => k.includes(".sync-conflict-")));
+
+  // 4. 第 2 层重叠保护：若编辑器正在敲的恰好是远端改的同一行，不覆盖打断输入
+  const overlapEditor = createMockEditor(
+    "本地正改第一行\n第二行内容\n第三行内容\n第四行内容\n第五行结尾-正在输入中",
+  );
+  a.app.workspace.getLeavesOfType = () => [
+    { view: { file: { path: livePath }, editor: overlapEditor } },
+  ];
+  b.touchFile(
+    livePath,
+    Buffer.from(
+      "远端改第一行\n第二行内容\n第三行内容\n第四行内容\n第五行结尾-正在输入中",
+    ),
+  );
+  await b.sync("full");
+  await a.runAuto("poll");
+  assert.equal(
+    overlapEditor.patchLog.length,
+    0,
+    "同行重叠修改不得强行覆盖编辑器未落盘文字",
+  );
+  a.app.workspace.getLeavesOfType = () => [];
+
+  // 5. 第 3 层（默认 modal 模式）：同行重叠真冲突 -> 登记可视化冲突条目 + 兜底副本 -> resolveConflict 一键解决并清理副本
+  const conflictPath = "行程.md";
+  a.touchFile(conflictPath, Buffer.from("日期：周一\n地点：明天去上海\n备注：带伞"));
+  await a.sync("full");
+  await b.sync("full");
+  a.touchFile(conflictPath, Buffer.from("日期：周一\n地点：明天去北京\n备注：带伞"));
+  b.touchFile(conflictPath, Buffer.from("日期：周一\n地点：明天去深圳\n备注：带伞"));
+  await a.sync("full");
+  await b.sync("full");
+  const pendingList = b.getPendingConflicts();
+  assert.equal(pendingList.length, 1);
+  assert.equal(pendingList[0].path, conflictPath);
+  assert.equal(pendingList[0].conflictCount, 1);
+  const conflictCopyPath = pendingList[0].conflictFile;
+  assert(b.data.has(conflictCopyPath), "未解决前应保留安全冲突副本");
+
+  // 通过可视化合并接口提交最终结果
+  await b.resolveConflict(
+    conflictPath,
+    "日期：周一\n地点：明天先去北京再去深圳\n备注：带伞",
+  );
+  assert.equal(b.getPendingConflicts().length, 0);
+  assert(!b.data.has(conflictCopyPath), "解决冲突后应自动将冲突副本移入回收站");
+  assert(b.trash.has(conflictCopyPath));
+  await a.sync("full");
+  assert.equal(
+    a.data.get(conflictPath).toString(),
+    "日期：周一\n地点：明天先去北京再去深圳\n备注：带伞",
+  );
+
+  // 6. 第 3 层（可选 inline 模式）：同行重叠真冲突直接写入行内冲突标记
+  const inlinePath = "行内标记.md";
+  a.touchFile(inlinePath, Buffer.from("首行\n原内容\n尾行"));
+  await a.sync("full");
+  await b.sync("full");
+  b.conflictMode = "inline";
+  a.touchFile(inlinePath, Buffer.from("首行\n左侧改动\n尾行"));
+  b.touchFile(inlinePath, Buffer.from("首行\n右侧改动\n尾行"));
+  await a.sync("full");
+  await b.sync("full");
+  const inlineText = b.data.get(inlinePath).toString();
+  assert(inlineText.includes("<<<<<<<"));
+  assert(inlineText.includes("======="));
+  assert(inlineText.includes(">>>>>>>"));
+  assert(inlineText.includes("左侧改动") && inlineText.includes("右侧改动"));
+  assert(
+    ![...b.data.keys()].some((k) => k.startsWith("行内标记.sync-conflict-")),
+    "行内标记模式不应额外产生冲突副本文件",
+  );
+
+  // 7. 端到端加密仓库下的自动三路合并 + 云端彻底清理应清除 bvm1- 合并边
+  const encPass = "MERGE-E2EE-KEY-2026-7777";
+  const ea = await device(null, { trackMtime: true });
+  const eb = await device(null, { trackMtime: true });
+  const encBase = "标题：机密\n段落A：原文\n段落B：中间不变\n段落C：原文";
+  ea.touchFile("机密.md", Buffer.from(encBase));
+  await ea.bindVault({ name: "加密合并库", encrypt: true, passphrase: encPass });
+  const encVid = ea.binding.id;
+  await eb.bindVault({ id: encVid, passphrase: encPass });
+  ea.touchFile(
+    "机密.md",
+    Buffer.from(encBase.replace("段落A：原文", "段落A：电脑补充")),
+  );
+  eb.touchFile(
+    "机密.md",
+    Buffer.from(encBase.replace("段落C：原文", "段落C：手机补充")),
+  );
+  await ea.sync("full");
+  await eb.sync("full");
+  await ea.sync("full");
+  const encExpected =
+    "标题：机密\n段落A：电脑补充\n段落B：中间不变\n段落C：手机补充";
+  assert.equal(ea.data.get("机密.md").toString(), encExpected);
+  assert.equal(eb.data.get("机密.md").toString(), encExpected);
+  assert(
+    [...files.keys()].some((p) => p.startsWith("/apps/笔记/bvm1-" + encVid + "-")),
+    "云端应存在 bvm1- 合并边",
+  );
+  for (const [p, f] of files) {
+    if (p.includes(encVid)) {
+      const txt = f.data.toString("utf8");
+      assert(!txt.includes("电脑补充") && !txt.includes("手机补充"));
+    }
+  }
+
+  // 验证彻底清理加密合并仓库会一并清除 bvm1- 合并边
+  ea.unlink();
+  eb.unlink();
+  const mgr = await device(null);
+  const managed = (await mgr.getManagedVaults()).find((v) => v.id === encVid);
+  await mgr.manageCloudVault(managed, "trash");
+  const inTrash = (await mgr.getManagedVaults()).find((v) => v.id === encVid);
+  await mgr.manageCloudVault(inTrash, "purge", encVid.slice(0, 8));
+  assert(
+    ![...files.keys()].some((p) =>
+      p.startsWith("/apps/笔记/bvm1-" + encVid + "-"),
+    ),
+    "彻底删除云端仓库后不应残留任何 bvm1- 合并边文件",
+  );
+
+  a.unlink();
+  b.unlink();
+  c.unlink();
+  console.log(
+    "PASS: three-layer conflict resolution (LCA 3-way auto-merge, bvm1 merge edges for 3rd peer, JSON key-level plugin settings merge, live editor cursor-safe incremental fusion, visual modal resolve + trash cleanup, inline markers, E2EE 3-way merge & cloud purge)",
   );
 }

@@ -1,5 +1,6 @@
 import { Platform } from "obsidian";
 import { md5 } from "js-md5";
+import { findCommonAncestor, threeWayMergeJson } from "./merge";
 import {
   addonKeyHash,
   addonLogicalKey,
@@ -20,8 +21,23 @@ import {
 
 const root = "0".repeat(32);
 
-function orderHeads(versions) {
+function orderHeads(versions, keyMergeEdges) {
   const parents = new Set([...versions.values()].map((v) => v.parent));
+  if (keyMergeEdges) {
+    for (const [mergedId, absorbedSet] of keyMergeEdges) {
+      const target = versions.get(mergedId);
+      if (!target) continue;
+      for (const absorbedId of absorbedSet) {
+        if (absorbedId !== mergedId && versions.has(absorbedId)) {
+          parents.add(absorbedId);
+          target.mergedFrom ||= [];
+          if (!target.mergedFrom.includes(absorbedId)) {
+            target.mergedFrom.push(absorbedId);
+          }
+        }
+      }
+    }
+  }
   const heads = [...versions.values()].filter((v) => !parents.has(v.id));
   for (const head of heads) {
     let node = head;
@@ -256,6 +272,7 @@ export async function reconcileAddons(
     scope,
     addonGroups,
     addonChanged,
+    mergeEdges = null,
     legacyAddonGroups = null,
     cryptoCtx = null,
     scanLocal,
@@ -267,6 +284,7 @@ export async function reconcileAddons(
     received: 0,
     removed: 0,
     conflicts: 0,
+    merged: 0,
     skipped: 0,
     needRestart: [],
   };
@@ -284,6 +302,9 @@ export async function reconcileAddons(
   const isMobile = Boolean(plugin.isMobile ?? Platform?.isMobile);
   const encrypted = Boolean(cryptoCtx);
   const addonPrefix = (encrypted ? "bve3-" : "bvs3-") + plugin.binding.id + "-";
+  const edgesOf = (key) => mergeEdges?.get(key) || null;
+  const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
+  const utf8Encoder = new TextEncoder();
 
   const keyFor = async (kind, pluginId) =>
     encrypted
@@ -294,6 +315,7 @@ export async function reconcileAddons(
   let received = 0;
   let removed = 0;
   let conflicts = 0;
+  let merged = 0;
   let skipped = 0;
 
   const store = getAddonStore(plugin, scope, false);
@@ -342,7 +364,7 @@ export async function reconcileAddons(
       }
       const versions = addonGroups.get(key);
       if (versions?.size) {
-        const heads = orderHeads(versions);
+        const heads = orderHeads(versions, edgesOf(key));
         for (const h of heads) {
           if (h.fsId && h.id !== known.id && !(known.seen || []).includes(h.id)) {
             prefetchList.push(h.fsId);
@@ -353,7 +375,7 @@ export async function reconcileAddons(
     }
     const versions = addonGroups.get(key);
     if (!versions?.size) continue;
-    const heads = orderHeads(versions);
+    const heads = orderHeads(versions, edgesOf(key));
     if (!heads.length) continue;
     unknownEntries.push({ key, head: heads[0] });
     for (const h of heads) {
@@ -562,7 +584,7 @@ export async function reconcileAddons(
 
     let skipInitialPkgUpload = false;
     if (encrypted && !pkgBase && local && pkgVersions.size) {
-      const existingHeads = orderHeads(pkgVersions);
+      const existingHeads = orderHeads(pkgVersions, edgesOf(pkgKey));
       if (existingHeads.length) {
         const remoteWinner = await fetchAddonVersion(existingHeads[0], pkgKey, true);
         if (!remoteWinner.deleted && remoteWinner.hash === local.pkgHash) {
@@ -637,7 +659,7 @@ export async function reconcileAddons(
 
       let skipInitialDataUpload = false;
       if (encrypted && !dataBase && hadLocalBefore && localData && dataVersions.size) {
-        const existingHeads = orderHeads(dataVersions);
+        const existingHeads = orderHeads(dataVersions, edgesOf(dataKey));
         if (existingHeads.length) {
           const remoteWinner = await fetchAddonVersion(existingHeads[0], dataKey, true);
           if (!remoteWinner.deleted && remoteWinner.hash === localDataHash) {
@@ -716,7 +738,7 @@ export async function reconcileAddons(
         hadLocalBefore &&
         stateVersions.size
       ) {
-        const existingHeads = orderHeads(stateVersions);
+        const existingHeads = orderHeads(stateVersions, edgesOf(stateKey));
         if (existingHeads.length) {
           const remoteWinner = await fetchAddonVersion(existingHeads[0], stateKey, true);
           if (!remoteWinner.deleted && remoteWinner.hash === localStateHash) {
@@ -790,7 +812,7 @@ export async function reconcileAddons(
     let { local, dirPresent } = ctx;
 
     const pkgVersions = addonGroups.get(pkgKey) || new Map();
-    const pkgHeads = orderHeads(pkgVersions);
+    const pkgHeads = orderHeads(pkgVersions, edgesOf(pkgKey));
     let activePkgDeleted = false;
     let activeIsDesktopOnly = Boolean(local?.isDesktopOnly);
 
@@ -866,12 +888,12 @@ export async function reconcileAddons(
       }
     }
 
-    // 应用 data.json 裁决
+    // 应用 data.json 裁决（支持不同配置键自动三路合并）
     const dataBase = getAddonStore(plugin, scope, false)[dataKey];
     const dataVersions = addonGroups.get(dataKey) || new Map();
     if (activePkgDeleted) {
       if (dataVersions.size) {
-        const dataHeads = orderHeads(dataVersions);
+        const dataHeads = orderHeads(dataVersions, edgesOf(dataKey));
         if (dataHeads.length) {
           saveAddonEntry(plugin, scope, dataKey, {
             kind: "data",
@@ -888,10 +910,10 @@ export async function reconcileAddons(
     } else if (dataVersions.size) {
       const localData = local?.dataBytes || null;
       const localDataHash = local?.dataHash || null;
-      const dataHeads = orderHeads(dataVersions);
+      const dataHeads = orderHeads(dataVersions, edgesOf(dataKey));
       if (dataHeads.length) {
         const currentData = getAddonStore(plugin, scope, false)[dataKey];
-        const dataWinner = dataHeads[0];
+        let dataWinner = dataHeads[0];
         const seenData = new Set(currentData?.seen || []);
         const fetchDataVersion = async (v) => {
           if (v.id === currentData?.id && (localData || currentData.hash === null)) {
@@ -907,7 +929,7 @@ export async function reconcileAddons(
           }
           return fetchAddonVersion(v, dataKey, encrypted);
         };
-        const incomingData = await fetchDataVersion(dataWinner);
+        let incomingData = await fetchDataVersion(dataWinner);
 
         for (const other of dataHeads.slice(1)) {
           if (seenData.has(other.id)) continue;
@@ -916,9 +938,110 @@ export async function reconcileAddons(
             !copy.deleted &&
             (incomingData.deleted || copy.hash !== incomingData.hash)
           ) {
-            if (await writeAddonDataConflict(vault, pluginId, other.id, copy.data)) {
-              conflicts++;
+            let autoMerged = false;
+            if (!incomingData.deleted) {
+              try {
+                const lca = findCommonAncestor(
+                  dataVersions,
+                  dataWinner,
+                  other,
+                  root,
+                );
+                const baseVersion = lca ? await fetchDataVersion(lca) : null;
+                const baseText =
+                  baseVersion && !baseVersion.deleted
+                    ? utf8Decoder.decode(baseVersion.data)
+                    : "";
+                const leftText = utf8Decoder.decode(incomingData.data);
+                const rightText = utf8Decoder.decode(copy.data);
+                const jsonMerged = threeWayMergeJson(
+                  baseText,
+                  leftText,
+                  rightText,
+                );
+                if (jsonMerged.ok) {
+                  const mergedBytes = utf8Encoder.encode(jsonMerged.merged);
+                  const mergedPlain = packAddon({
+                    kind: "data",
+                    pluginId,
+                    parent: dataWinner.id,
+                    payload: mergedBytes,
+                  });
+                  const mergedWire = encrypted
+                    ? await cryptoCtx.seal({
+                        kind: "addon",
+                        key: dataKey,
+                        parent: dataWinner.id,
+                        plaintext: mergedPlain,
+                        compressHint: "data.json",
+                      })
+                    : mergedPlain;
+                  const mergedId = md5(mergedWire);
+                  if (!dataVersions.has(mergedId)) {
+                    await plugin.upload(
+                      dir +
+                        "/" +
+                        addonPrefix +
+                        dataKey +
+                        "-" +
+                        dataWinner.id +
+                        "-" +
+                        mergedId +
+                        ".bin",
+                      mergedWire,
+                      token,
+                    );
+                    dataVersions.set(mergedId, {
+                      id: mergedId,
+                      parent: dataWinner.id,
+                      mergedFrom: [other.id],
+                    });
+                    addonGroups.set(dataKey, dataVersions);
+                    sent++;
+                  }
+                  await plugin.publishMergeEdge(
+                    dir,
+                    dataKey,
+                    other.id,
+                    mergedId,
+                    token,
+                    mergeEdges,
+                  );
+                  dataWinner = dataVersions.get(mergedId);
+                  incomingData = {
+                    kind: "data",
+                    pluginId,
+                    deleted: false,
+                    data: mergedBytes,
+                    hash: md5(mergedBytes),
+                  };
+                  merged++;
+                  autoMerged = true;
+                }
+              } catch {
+                // JSON 自动合并异常时回退为保留冲突副本
+              }
             }
+            if (!autoMerged) {
+              if (
+                await writeAddonDataConflict(vault, pluginId, other.id, copy.data)
+              ) {
+                conflicts++;
+              }
+            }
+          } else if (
+            !copy.deleted &&
+            !incomingData.deleted &&
+            copy.hash === incomingData.hash
+          ) {
+            await plugin.publishMergeEdge(
+              dir,
+              dataKey,
+              other.id,
+              dataWinner.id,
+              token,
+              mergeEdges,
+            );
           }
           seenData.add(other.id);
         }
@@ -960,7 +1083,7 @@ export async function reconcileAddons(
     const stateVersions = addonGroups.get(stateKey) || new Map();
     if (activePkgDeleted) {
       if (stateVersions.size) {
-        const stateHeads = orderHeads(stateVersions);
+        const stateHeads = orderHeads(stateVersions, edgesOf(stateKey));
         if (stateHeads.length) {
           saveAddonEntry(plugin, scope, stateKey, {
             kind: "state",
@@ -978,7 +1101,7 @@ export async function reconcileAddons(
     } else if (stateVersions.size) {
       const desktopOnlyOnMobile = isMobile && activeIsDesktopOnly;
       const localEnabled = localScan.enabledSet.has(pluginId);
-      const stateHeads = orderHeads(stateVersions);
+      const stateHeads = orderHeads(stateVersions, edgesOf(stateKey));
       if (stateHeads.length) {
         const currentState = getAddonStore(plugin, scope, false)[stateKey];
         const stateWinner = stateHeads[0];
@@ -1056,5 +1179,5 @@ export async function reconcileAddons(
     needRestart = applied.needRestart;
   }
 
-  return { sent, received, removed, conflicts, skipped, needRestart };
+  return { sent, received, removed, conflicts, merged, skipped, needRestart };
 }

@@ -11,6 +11,8 @@ const encRevision =
   /^bve1-([0-9a-f]{32})-([0-9a-f]{32})-[0-9a-f]{32}-[0-9a-f]{32}\.bin$/;
 const encAddon =
   /^bve3-([0-9a-f]{32})-([0-9a-f]{32})-[0-9a-f]{32}-[0-9a-f]{32}\.bin$/;
+const mergeEdge =
+  /^bvm1-([0-9a-f]{32})-([0-9a-f]{32})-([0-9a-f]{32})-([0-9a-f]{32})\.json$/;
 const encoder = new TextEncoder();
 
 export function base64url(bytes) {
@@ -64,6 +66,15 @@ export function encControlName(id) {
   return "bvs2-enc-" + id + ".json";
 }
 
+export function mergeEdgeName(vaultId, key, absorbedId, mergedId) {
+  if (
+    ![vaultId, key, absorbedId, mergedId].every((v) => /^[0-9a-f]{32}$/.test(v))
+  ) {
+    throw new Error("无效的合并边标识");
+  }
+  return "bvm1-" + vaultId + "-" + key + "-" + absorbedId + "-" + mergedId + ".json";
+}
+
 // 每个仓库发布各自标记，避免多设备互相覆盖共享索引
 export function addToCatalog(catalog, file) {
   if (file.isdir) return;
@@ -85,24 +96,44 @@ export function addToCatalog(catalog, file) {
     !addon &&
     !encVer &&
     encAddon.exec(name);
-  if (!descriptor && !version && !addon && !encVer && !encAdd && !state && !encMeta)
+  const merge =
+    !state &&
+    !encMeta &&
+    !descriptor &&
+    !version &&
+    !addon &&
+    !encVer &&
+    !encAdd &&
+    mergeEdge.exec(name);
+  if (
+    !descriptor &&
+    !version &&
+    !addon &&
+    !encVer &&
+    !encAdd &&
+    !merge &&
+    !state &&
+    !encMeta
+  )
     return;
   const id = state
     ? state[2]
-    : (encMeta || descriptor || version || addon || encVer || encAdd)[1];
+    : (encMeta || descriptor || version || addon || encVer || encAdd || merge)[1];
   const kind = state
     ? state[1]
     : encMeta
       ? "enc"
       : descriptor
         ? "marker"
-        : addon
-          ? "addon"
-          : encVer
-            ? "encRevision"
-            : encAdd
-              ? "encAddon"
-              : "revision";
+        : merge
+          ? "merge"
+          : addon
+            ? "addon"
+            : encVer
+              ? "encRevision"
+              : encAdd
+                ? "encAddon"
+                : "revision";
   const entry = catalog.get(id) || { id, name: "", updated: 0 };
   if (state) {
     entry.trashed = true;
